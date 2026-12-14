@@ -70,14 +70,11 @@ FABRIC=switch scripts/build.sh check            # FABRIC=ring for a cabled ring
 # 5. An API key (or KEYLESS=1 when serving on 127.0.0.1 only)
 ( umask 077; openssl rand -hex 24 > ~/dsgb10/api-key )
 
-# 6. Optional: the image encoder
-CKPT=/path/to/DeepSeek-V4.1-Flash-1214 IMAGE=<torch image> scripts/vision.sh
-
-# 7. Serve (add VISION_ADDR=127.0.0.1:18950 for images)
+# 6. Serve (text only; add VISION=1 VISION_IMAGE=<torch image> for images, below)
 CKPT=/path/to/DeepSeek-V4.1-Flash-1214 FABRIC=switch scripts/start.sh serve
 scripts/start.sh status
 
-# 8. Try it
+# 7. Try it
 curl -s http://127.0.0.1:8888/v1/chat/completions \
   -H "Authorization: Bearer $(cat ~/dsgb10/api-key)" -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Say hi."}]}'
@@ -87,6 +84,35 @@ curl -s http://127.0.0.1:8888/v1/chat/completions \
 header. `scripts/start.sh logs` follows the front end's log; `stop`, `stop-forget` (also drops kept sessions) and
 `restart` do what they say. To serve 1017 instead, provision and serve with its checkpoint directory; a vision
 encoder must be extracted from the same checkpoint the engine serves.
+
+### Images (optional)
+
+The default is text only: no PyTorch and no container are needed, and image parts are refused. With `VISION=1`,
+`engine/server/service.sh` runs the image encoder (`tools/vision`) on rank 0 as a part of the service
+(`DSGB10_VISION_CMD`, upstream PR #15): in a container in the foreground (`docker run --rm --init --name
+pico-vision ...`), on `127.0.0.1:$VISION_PORT`; it starts the encoder before the engine (its weights load while text
+is already served), starts it again when it exits (after 2, 10, 60, 300 s, then every 15 minutes; these exits never
+count as service failures), stops it with the service, gives dsfront `--vision-addr`, and reports it in
+`scripts/start.sh status` (its log is `logs/vision.log`). While it is down, image requests answer 503 and text is
+unaffected.
+
+```bash
+CKPT=/path/to/DeepSeek-V4.1-Flash-1214 FABRIC=switch VISION=1 VISION_IMAGE=<torch image> scripts/start.sh serve
+```
+
+| Variable | Default | What |
+|---|---|---|
+| `VISION` | `0` | `1`: the encoder runs as a part of the service |
+| `VISION_IMAGE` | (required with `VISION=1`) | an aarch64 container image with CUDA PyTorch, Pillow and safetensors |
+| `VISION_DIR` | `$CKPT-vision` | the vision tower (266 tensors, about 0.9 GiB); extracted from `CKPT` with `scripts/extract_vision.py` at the first `serve` if it is not there |
+| `VISION_PORT` | `18950` | the encoder's port on 127.0.0.1 |
+| `VISION_ADDR` | unset | instead of `VISION=1`: `host:port` of an encoder run apart, for example by `scripts/vision.sh` (setting both is refused) |
+
+`scripts/vision.sh` still starts the encoder by hand (`docker run -d --restart unless-stopped`, container
+`pico-vision`); serve with `VISION_ADDR=127.0.0.1:18950` then. A container named `pico-vision` that is already
+there (that one, or one left behind) makes the service's encoder fail to start until `docker rm -f pico-vision`,
+and `service.sh start` refuses a port something already listens on. The encoder takes about 1.3 GiB of rank 0's
+GPU memory and stays up while the ring is lent.
 
 `python3 scripts/compare_ckpt.py <old> <new>` checks that two checkpoints have the same tensor names, dtypes and
 shapes, and reports which weights changed.

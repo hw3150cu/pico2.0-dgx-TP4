@@ -14,7 +14,12 @@
 #   ENCODING     dsfront's chat encoding: 1214 (DeepSeek-V4.1-Flash-1214's tokenisation by control-token
 #                spans), 1017 (for the 1017 checkpoint) or v4.1  [1214]
 #   SLOTS, BIG_SLOTS  concurrent sessions, of them 1M-context ones  [8, 4]
-#   VISION_ADDR  host:port of the optional image encoder (tools/vision, scripts/vision.sh) [unset: text only]
+#   VISION=1     images: service.sh runs the image encoder (tools/vision) in a container on rank 0 beside
+#                dsfront, starts it again when it exits and stops it with the service      [0: text only]
+#     VISION_IMAGE  a container image with CUDA PyTorch, Pillow and safetensors (aarch64)  [required with VISION=1]
+#     VISION_DIR    the vision tower, extracted from CKPT here if it is not yet             [$CKPT-vision]
+#     VISION_PORT   the encoder's port on 127.0.0.1                                         [18950]
+#   VISION_ADDR  host:port of an image encoder run apart (scripts/vision.sh), instead of VISION=1 [unset]
 #   EXTRA_ENGINE_ARGS  more engine flags, e.g. "--setenv DSGB10_FOO=1"
 #
 # The engine settings are upstream's README "run it" block, minus DSGB10_OEA (a lossy expert re-route),
@@ -38,7 +43,13 @@ serve_env() {
 
   local front="--tokenizer $CKPT/tokenizer.json --model-name ${MODEL_NAME:-deepseek-v4.1-flash} --encoding ${ENCODING:-1214}"
   front+=" --table-sessions 1024 --table-tokens 33554432"
-  [ -n "${VISION_ADDR:-}" ] && front+=" --vision-addr $VISION_ADDR --max-image-rows-in-flight 40000"
+  unset DSGB10_VISION_CMD
+  if [ "${VISION:-0}" = 1 ]; then
+    vision_cmd
+    front+=" --max-image-rows-in-flight 40000"  # service.sh adds --vision-addr
+  elif [ -n "${VISION_ADDR:-}" ]; then
+    front+=" --vision-addr $VISION_ADDR --max-image-rows-in-flight 40000"
+  fi
   export DSGB10_FRONT_ARGS="$front"
 
   local fabric=""
@@ -69,6 +80,27 @@ serve_env() {
   --setenv DSGB10_PROXY_CPU=2 --setenv DSGB10_ENGRAM_CPU=3 --setenv DSGB10_END_EARLY=1 \
   --setenv DSGB10_UPV=53 \
   --interleave-pct 0 --prefill-rows 16384 --snap-every 2048 ${EXTRA_ENGINE_ARGS:-}"
+}
+
+# VISION=1: the image encoder's command for service.sh (DSGB10_VISION_CMD), a container in the
+# foreground; service.sh adds --host 127.0.0.1 --port DSGB10_VISION_PORT and passes VISION_PRELOAD=1.
+# --init: the encoder is not the container's process 1, so the service's SIGTERM stops it. The name
+# keeps it to one: a container of that name already there (scripts/vision.sh's) makes each start fail
+# (logs/vision.log) until it is removed, and service.sh start refuses a port something listens on.
+vision_cmd() {
+  [ -z "${VISION_ADDR:-}" ] || { echo "VISION=1 runs the encoder here; VISION_ADDR names one run elsewhere: set one of them"; exit 2; }
+  local image=${VISION_IMAGE:?VISION=1: set VISION_IMAGE to a container image with CUDA PyTorch, Pillow and safetensors}
+  local dir=${VISION_DIR:-${CKPT%/}-vision} name=pico-vision
+  command -v docker > /dev/null || { echo "VISION=1 needs docker (with the NVIDIA runtime)"; exit 1; }
+  if [ ! -f "$dir/vision.safetensors" ]; then
+    echo "extracting the vision tower of $CKPT to $dir"
+    python3 "$ROOT/scripts/extract_vision.py" "$CKPT" "$dir"
+  fi
+  local cmd
+  printf -v cmd '%q ' docker run --rm --init --name "$name" --no-healthcheck --gpus all --net=host --memory=6g \
+    -e VISION_PRELOAD -v "$dir":/model:ro -v "$ROOT/tools/vision":/app:ro --entrypoint python3 "$image" \
+    /app/vision_encoder.py --max-images 100 --max-rows 40000
+  export DSGB10_VISION_CMD="${cmd% }" DSGB10_VISION_PORT=${VISION_PORT:-18950}
 }
 
 case ${1:-} in
