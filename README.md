@@ -24,7 +24,8 @@ v2.0 -> pico-core (a trimmed fork) -> this tree. [PATCHES.md](PATCHES.md) lists 
 - **Tool calls:** parsed anywhere in the output, malformed protocol answered as an error instead of content
   (#15, with 1214's grounding markers kept in the output, #22); the loop guard no longer stops calls with repetitive
   arguments (#16); opt-in `--stream-tool-args` (#20).
-- **Batched decoding** bit-identical to the same sessions alone at 9..16 rows with the served settings (#14).
+- **Batched decoding** bit-identical to the same sessions alone: at 9..16 rows (#14), and in the wide steps of 5-8
+  concurrent streams (no `DSGB10_EXACT_SOLO`, #25). **16 slots** (#25): 16 streams decode together, +57 % at c16.
 - **Images, optional:** `VISION=1` runs the encoder as a part of the service (#18), and image turns get prefix
   reuse (#19). Opt-in io-wq affinity for Engram files on ZFS (`IOWQ_AFF=1`, #21).
 - **Sessions:** a session a request forks from stays until that request ends (#23). Opt-in: the Engram row cache
@@ -225,20 +226,21 @@ assistant content that is not a string) is followed under `--encoding 1214`.
 
 Four DGX Spark (GB10), switched two-rail RoCE fabric, DeepSeek-V4.1-Flash-1214, `scripts/start.sh` defaults
 (`FABRIC=switch`), 2026-12-14. [sparkDash](https://github.com/MiaAI-Lab/sparkDash) benchmarks; three decode runs
-on two builds of this release (the range is shown), one cold prefill run of each context size per build.
+on builds of this release, one cold prefill run of each context size per build (the range is shown).
 
-Decode, aggregate tok/s over all streams (greedy, thinking off, prose prompts, 2,048 tokens a stream):
+Decode, aggregate tok/s over all streams (greedy, thinking off, prose prompts, 2,048 tokens a stream). The
+defaults: 16 slots, exact wide steps (#25); one run. Runs with 8 slots gave c1-c8 within 1 % of these.
 
-| Concurrent streams | 4 | 8 | 2 | 1 |
-|---|---|---|---|---|
-| Aggregate tok/s | 194.6-195.5 | 252.0-253.5 | 143.9-145.2 | 104.1-105.6 |
-| Slowest stream, tok/s | 48.8-49.0 | 31.5-31.9 | 72.2-72.9 | 104.1-105.6 |
+| Concurrent streams | 4 | 8 | 16 | 2 | 1 |
+|---|---|---|---|---|---|
+| Aggregate tok/s | 195.0 | 254.8 | 348.9 | 144.7 | 105.4 |
+| Slowest stream, tok/s | 48.9 | 32.0 | 21.9 | 72.6 | 105.4 |
 
 Cold prefill (nothing reused), tok/s:
 
 | Context | 8K | 16K | 32K | 128K | 256K |
 |---|---|---|---|---|---|
-| tok/s | 11,883-12,021 | 11,955-11,990 | 11,864-11,878 | 11,738-11,770 | 11,592-11,616 |
+| tok/s | 11,883-12,021 | 11,955-11,994 | 11,864-11,888 | 11,738-11,770 | 11,590-11,616 |
 
 Quality (sparkDash quality suite, scoring version 5, thinking on): 98.2 %: qa 150/150, reasoning 200/200,
 arithmetic 200/200, tracking 199/200, GSM8K 188/188, MMLU-Pro 254/300 (17 of the 300 stopped at the suite's
@@ -247,9 +249,11 @@ plain-text answers.
 
 Settings that are not the default, measured the same way (one decode run each):
 
-| Setting | c4 | c8 | Note |
-|---|---|---|---|
-| `ENGRAM_PREFAULT=1` | 190.7 | 245.5 | session store 12.00 -> 9.22 GiB a rank |
+| Setting | c4 | c8 | c16 | Note |
+|---|---|---|---|---|
+| 8 slots, `DSGB10_EXACT_SOLO=136` (the previous defaults) | 194.6 | 252.3 | 221.8 | 8 streams at once differ from each alone |
+| `DSGB10_WIDE=0` (no wide steps) | 193.9 | 236.3 | | |
+| `ENGRAM_PREFAULT=1`, two runs | 190.7, 181.7 | 245.5, 247.9 | | session store 12.00 -> 9.22 GiB a rank |
 
 ## Upstream issues and PRs
 
