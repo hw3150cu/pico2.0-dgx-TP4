@@ -19,7 +19,8 @@ v2.0 -> pico-core (a trimmed fork) -> this tree. [PATCHES.md](PATCHES.md) lists 
   from 1017).
 - **A faster prefill MoE kernel** (`DSGB10_UPV=53`, PATCHES.md #12): prefill +1.8 % to +3.1 %, bitwise-identical
   outputs.
-- **16K-row prefill chunks** and draft settings tuned on a switched fleet (PATCHES.md #13).
+- **16K-row prefill chunks** and draft settings tuned on a switched fleet (PATCHES.md #13); the confidence gate
+  off by default (`GATE=1` turns it on): fitted on 1017, it gave no gain on 1214 at one stream.
 - **1214's own tokenisation** (`--encoding 1214`, the default in `scripts/start.sh`; PATCHES.md #17): control-token
   strings inside messages are ordinary text, as in DeepSeek's reference encoder.
 - **Tool calls:** parsed anywhere in the output, malformed protocol answered as an error instead of content
@@ -39,7 +40,7 @@ v2.0 -> pico-core (a trimmed fork) -> this tree. [PATCHES.md](PATCHES.md) lists 
 | `tools/vision/` | the image encoder (optional; PyTorch, in a container) |
 | `fleet/` | `switch.example.conf` (switched fabric) and upstream's `homelab.conf` (cabled ring, with every key explained) |
 | `checksums/` | SHA-256 of the checkpoint files and the Hugging Face revision this release was checked against |
-| `data/cfmlp_cml.bin` | the confidence gate's weights (5.5 KB) |
+| `data/cfmlp_cml.bin` | the confidence gate's weights (5.5 KB; used with `GATE=1`) |
 
 ## Requirements
 
@@ -102,6 +103,7 @@ header. `scripts/start.sh logs` follows the front end's log; `stop`, `stop-forge
 | `VISION_IMAGE` | (required with `VISION=1`) | the encoder's container image (CUDA PyTorch, Pillow, safetensors; aarch64) |
 | `VISION_DIR` | `$CKPT-vision` | the extracted vision tower |
 | `VISION_PORT` | `18950` | the encoder's port on 127.0.0.1 |
+| `GATE` | `0` | `1`: the confidence gate (`DSGB10_CF_MLP=~/dsgb10/cfmlp_cml.bin`, installed by `scripts/provision.sh`, and `DSGB10_CF_ALPHA=1.0`). Off by default: on DeepSeek-V4.1-Flash-1214 the 1017-fitted gate gave no gain at one stream (sdbench c1: gate on 100.2-106.8 tok/s, off 105.6-105.7, the same output hash in all 6 runs). Outputs are the same either way |
 | `IOWQ_AFF` | `0` | `1`: `--setenv DSGB10_IOWQ_AFF=1`, for Engram files on ZFS ([below](#engram-reads-on-zfs-optional)) |
 | `EXTRA_FRONT_ARGS` | empty | more dsfront flags, for example `--stream-tool-args` ([below](#streaming-tool-calls-in-pieces-optional)) |
 

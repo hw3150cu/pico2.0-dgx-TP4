@@ -20,12 +20,15 @@
 #     VISION_DIR    the vision tower, extracted from CKPT here if it is not yet             [$CKPT-vision]
 #     VISION_PORT   the encoder's port on 127.0.0.1                                         [18950]
 #   VISION_ADDR  host:port of an image encoder run apart (scripts/vision.sh), instead of VISION=1 [unset]
+#   GATE=1       the confidence gate (DSGB10_CF_MLP with data/cfmlp_cml.bin, which provision.sh installs;
+#                DSGB10_CF_ALPHA=1.0): fitted on 1017, no gain on 1214 at one stream; outputs the same [0: off]
 #   IOWQ_AFF=1   the Engram reader's io-wq workers off the engine's pinned CPUs (DSGB10_IOWQ_AFF=1): for
 #                Engram files on ZFS, whose reads never issue inline; no effect on ext4      [0]
 #   EXTRA_ENGINE_ARGS  more engine flags, e.g. "--setenv DSGB10_FOO=1"
 #   EXTRA_FRONT_ARGS   more dsfront flags, e.g. "--stream-tool-args"
 #
-# The engine settings are upstream's README "run it" block, minus DSGB10_OEA (a lossy expert re-route),
+# The engine settings are upstream's README "run it" block, minus DSGB10_OEA (a lossy expert re-route) and
+# the confidence gate (GATE=1 adds it),
 # plus END_EARLY (upstream main), this tree's CPU pinning, the faster prefill MoE up kernel (DSGB10_UPV=53),
 # 16K-row prefill chunks and the draft settings tuned on a switched fleet (PATCHES.md). Every one is
 # output-lossless.
@@ -61,13 +64,11 @@ serve_env() {
     ring)   fabric="" ;;
     *) echo "FABRIC must be ring or switch"; exit 2 ;;
   esac
-  # DSGB10_CF_MLP: an absolute path that must be the same on every box (scripts/provision.sh puts it there)
   export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots ${SLOTS:-8} --big-slots ${BIG_SLOTS:-4} \
   --setenv DSGB10_BUDGET=1 \
   --setenv DSGB10_DRAFT1=4 --setenv DSGB10_WIDE=64 \
   --setenv DSGB10_WIDE_COST=24,2.2,57,1.1 \
   --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1 \
-  --setenv DSGB10_CF_MLP=$HOME/dsgb10/cfmlp_cml.bin --setenv DSGB10_CF_ALPHA=1.0 \
   --setenv DSGB10_CERT=1 $fabric \
   --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2 \
   --setenv DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60 \
@@ -83,6 +84,8 @@ serve_env() {
   --setenv DSGB10_PROXY_CPU=2 --setenv DSGB10_ENGRAM_CPU=3 --setenv DSGB10_END_EARLY=1 \
   --setenv DSGB10_UPV=53 \
   --interleave-pct 0 --prefill-rows 16384 --snap-every 2048"
+  # GATE=1: DSGB10_CF_MLP is an absolute path that must be the same on every box (scripts/provision.sh puts it there)
+  [ "${GATE:-0}" = 1 ] && DSGB10_ENGINE_ARGS+=" --setenv DSGB10_CF_MLP=$HOME/dsgb10/cfmlp_cml.bin --setenv DSGB10_CF_ALPHA=1.0"
   [ "${IOWQ_AFF:-0}" = 1 ] && DSGB10_ENGINE_ARGS+=" --setenv DSGB10_IOWQ_AFF=1"
   DSGB10_ENGINE_ARGS+=" ${EXTRA_ENGINE_ARGS:-}"
 }
