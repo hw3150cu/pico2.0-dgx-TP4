@@ -104,4 +104,8 @@ A reasonable reading order: `server.rs` → `serve.cpp` → `model.cu` → `spec
 
 See [PATCHES.md](../PATCHES.md). In the map above: sampling (`sample.cu`, `dspark.cu`), the scheduler
 (`serve.cpp`, END_EARLY), the rank process's CPU pinning (`main.cpp`), the ring's RoCE address lookup
-(`ring.cpp`), and the front end's session limits and `/metrics` (`main.rs`, `server.rs`, `gate.rs`).
+(`ring.cpp`), and the front end's session limits and `/metrics` (`main.rs`, `server.rs`, `gate.rs`). In pico
+20261214 also: the batch graph's RMSNorm (`model.cu`), the stream parser and the loop guard (`encoding.rs`,
+`guard.rs`), 1214's tokenisation by control-token spans (`encoding.rs`, `tokenizer/mod.rs`, `session.rs`), image
+prefix reuse (`session.rs`, `serve.cpp`), the service's image encoder (`service.sh`) and the Engram reader's
+io-wq affinity (`store.cpp`).

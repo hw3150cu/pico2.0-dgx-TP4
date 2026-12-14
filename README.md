@@ -20,6 +20,14 @@ v2.0 -> pico-core (a trimmed fork) -> this tree. [PATCHES.md](PATCHES.md) lists 
 - **A faster prefill MoE kernel** (`DSGB10_UPV=53`, PATCHES.md #12): prefill +1.8 % to +3.1 %, bitwise-identical
   outputs.
 - **16K-row prefill chunks** and draft settings tuned on a switched fleet (PATCHES.md #13).
+- **1214's own tokenisation** (`--encoding 1214`, the default in `scripts/start.sh`; PATCHES.md #17): control-token
+  strings inside messages are ordinary text, as in DeepSeek's reference encoder.
+- **Tool calls:** parsed anywhere in the output, malformed protocol answered as an error instead of content
+  (#15); the loop guard no longer stops calls with repetitive arguments (#16); opt-in `--stream-tool-args` (#20).
+- **Batched decoding** bit-identical to the same sessions alone at 9..16 rows with the served settings (#14).
+- **Images, optional:** `VISION=1` runs the encoder as a part of the service (#18), and image turns get prefix
+  reuse (#19). Opt-in io-wq affinity for Engram files on ZFS (`IOWQ_AFF=1`, #21).
+- [Upstream issues and PRs](#upstream-issues-and-prs) this release takes, and those it does not.
 
 ## What's here
 
@@ -82,8 +90,31 @@ curl -s http://127.0.0.1:8888/v1/chat/completions \
 
 `scripts/start.sh` lists every setting (address, port, key, slots, image encoder, extra engine flags) in its
 header. `scripts/start.sh logs` follows the front end's log; `stop`, `stop-forget` (also drops kept sessions) and
-`restart` do what they say. To serve 1017 instead, provision and serve with its checkpoint directory; a vision
-encoder must be extracted from the same checkpoint the engine serves.
+`restart` do what they say. To serve 1017 instead, provision and serve with its checkpoint directory and
+`ENCODING=1017`; a vision encoder must be extracted from the same checkpoint the engine serves.
+
+### Options of `scripts/start.sh` added in this release
+
+| Variable | Default | What |
+|---|---|---|
+| `ENCODING` | `1214` | dsfront's `--encoding`: `1214` (DeepSeek-V4.1-Flash-1214's tokenisation by control-token spans), `1017` (for the 1017 checkpoint) or `v4.1` |
+| `VISION` | `0` | `1`: the image encoder as a part of the service ([Images](#images-optional)) |
+| `VISION_IMAGE` | (required with `VISION=1`) | the encoder's container image (CUDA PyTorch, Pillow, safetensors; aarch64) |
+| `VISION_DIR` | `$CKPT-vision` | the extracted vision tower |
+| `VISION_PORT` | `18950` | the encoder's port on 127.0.0.1 |
+| `IOWQ_AFF` | `0` | `1`: `--setenv DSGB10_IOWQ_AFF=1`, for Engram files on ZFS ([below](#engram-reads-on-zfs-optional)) |
+| `EXTRA_FRONT_ARGS` | empty | more dsfront flags, for example `--stream-tool-args` ([below](#streaming-tool-calls-in-pieces-optional)) |
+
+dsfront flags added: `--encoding 1214`, `--stream-tool-args`, `--protocol-error-dir DIR` (also
+`DSFRONT_PROTOCOL_ERROR_DIR`; off by default: on a malformed tool-call protocol, the output's raw bytes and ids in
+a new private directory; they hold conversation text), and `DSFRONT_DUMP_DIR` for `--dump-dir`, which now also
+writes each output's raw bytes (`N.out.bin`).
+
+A malformed or unfinished tool call (DSML that does not parse, DSML in a request without tools, a call cut off by
+`max_tokens` or a stop string) is answered as an error (HTTP 500, or an error event in a stream: "malformed model
+output protocol: ..."), never as content. The repetition guard (`--no-loop-guard` turns it off) stops a reply that
+repeats a 32-256-token n-gram 4 times, one token 64 times, or 8 identical lines of 16+ characters; it does not look
+inside tool-call blocks.
 
 ### Images (optional)
 
@@ -162,15 +193,57 @@ shapes, and reports which weights changed.
 | Engram hash map | the map the engine was validated with |
 | Vision tower extract | 266 tensors, byte-identical to the checkpoint |
 | Confidence gate on vs off, same prompt | identical output (the gate only chooses which drafts are verified) |
+| Prompt text vs 1214's `encoding.py` (`dsfront enccheck`, upstream's `gen_encoding_cases.py`) | 6,305 encode and 4,009 parse cases, 0 mismatches (v4.1: 6,201 / 4,009; 1017: 6,305 / 4,009) |
+| Token ids vs 1214's `tokenize_prompt` (`--encoding 1214`) | 7,328 prompts and 1,513 session cases (7,368 requests), 0 mismatches |
+| Front end `cargo test` | 82 passed |
 
-Known difference: DeepSeek's 1214 reference encoder (`encoding/encoding.py`) now tokenizes control-token strings
-that appear inside message text as plain text. `frontend/src/encoding.rs` follows the 1017 encoder; the rendered
-prompt text is the same, and this tokenizer change is not ported yet.
+How `--encoding 1214` was validated: `frontend/tools/gen_tokenize_cases.py --checkpoint <1214> --out cases.jsonl
+--from <upstream gen_encoding_cases.py output>` runs the checkpoint's own `encoding.py` (`encode_messages` and
+`tokenize_prompt`, with a `tokenizers.Tokenizer` of the checkpoint's `tokenizer.json`; `transformers` is not
+needed) over DeepSeek's five `encoding/tests/test_input_*.json` in both thinking modes, targeted cases with
+control-token strings (`<｜User｜>`, `</think>`, `｜DSML｜`, BOS/EOS, grounding markers, a whole prompt quoted)
+inside user, system, tool-result, tool-schema, reminder, assistant and argument text, every effort form, tools,
+images, tasks, context splits and two 300 KB prompts, 1,500 random conversations, and upstream's 6,305 encode
+cases. `dsfront enccheck cases.jsonl --encoding 1214 --tokenizer <1214>/tokenizer.json` renders each case,
+tokenises it (on one thread and on eight) and compares the ids; each session case sends its requests (the turns of
+a conversation, and conversations that share text where one has a control token and the other the same string as
+text) through one session table and compares the planned ids, reused prefix included, with the cold reference ids.
+Result: 0 mismatches; 5,643 of the 7,368 requests reused a kept session (1.89 M of 2.39 M ids). As controls, the
+same cases under `--encoding 1017` give 4,975 mismatches, and the session table without its control-token check
+gives 2. The one rendering difference between 1017's and 1214's `encoding.py` in these cases (1214 refuses
+assistant content that is not a string) is followed under `--encoding 1214`.
 
 ## Measured
 
 To be added: sparkDash decode (1-8 concurrent streams), cold prefill (8K-256K) and the sparkDash quality suite,
 on a four-Spark switched fleet, 1214 against 1017 on the same build.
+
+## Upstream issues and PRs
+
+Against [Picom-code/pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4), as of this release.
+
+Carried or fixed here:
+
+| Upstream | What | Here |
+|---|---|---|
+| issue #8, PRs #3 (ofan), #40 (ajclark) | sampler noise could be +inf at temperature > 0 | PATCHES.md #1 (the same fix as #3 / #40) |
+| PR #10 (SvangenStudios) | RoCE GID by address | #4 |
+| PRs #12 / #20 (100menotu001, vesatikkanen) | `GET /metrics` | #5 |
+| PR #36 (cawilliamson) | session table limits | #3 |
+| PR #38 (cawilliamson) | prefill interleave | #11 |
+| issue #18, PR #19 (grisetio) | 9..16-row batch steps not bit-identical with `DSGB10_EXACT_SOLO` | #14 |
+| PR #2 (ofan) | tool calls anywhere, malformed protocol as an error | #15 |
+| issue #35 (jcrapsey) | the loop guard stopped valid tool calls | #16 (this tree's fix) |
+| PR #15 (mpfaffenberger) | the vision encoder as a part of the service | #18 |
+| PR #41 (imadcat; a rebase of #9 by thkempka) | prefix reuse for image turns | #19 |
+| issue #14, PR #7 (mpfaffenberger) | stream tool calls in pieces | #20 (opt-in) |
+| PR #37 (cawilliamson) | io-wq workers off the Engram reader's CPU | #21 (opt-in) |
+| issue #27 (letsrock85) | limited reasoning levels; no `/metrics` | both already here: `reasoning_effort` takes `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `ultra`, `max` and 1-100; `/metrics` is #5. Its memory-growth report is not addressed |
+
+Not taken in this release: #47 (the Anthropic Messages API), #39 and #49 (more `/metrics` series), #51 (dsfront's
+default encoding; `scripts/start.sh` passes `--encoding` itself), #52 (another multimodal prefix cache, overlapping
+#41), #21, #23, #25, #26, #29, #30 and #33 (text checkpoints and fork selection), #54 (`--prefill-chunk`) and #55
+(`--engram-prefault`).
 
 ## Works with sparkDash
 
@@ -193,7 +266,8 @@ pico support.
 - **[MiaAI-Lab](https://github.com/MiaAI-Lab)**: sparkDash, and upstream's thinking, 100-image and video input
   (pico-dgx-ds4 PRs #4, #5, #6).
 - **Community fixes carried here** (PATCHES.md): calvarado2004 (#8), ajclark (#40), SvangenStudios (#10),
-  100menotu001 (#12), vesatikkanen (#20), cawilliamson (#36, #38).
+  100menotu001 (#12), vesatikkanen (#20), cawilliamson (#36, #38, #37), grisetio (#19, issue #18), ofan (#2),
+  mpfaffenberger (#15, #7, issue #14), imadcat (#41) and thkempka (#9), jcrapsey (issue #35).
 
 ## Licence
 
