@@ -89,9 +89,55 @@ and P1 and P2 wait for this build's profile.
 Not listed: the confidence gate refit (at most about +1 % at one stream, nothing at 2+), faster decode GEMVs (a few
 per cent of headroom at most, and the coded-weight attempt was par), and anything that changes tokens.
 
+## Step 1 results (profile and prefill knobs, this build)
+
+Rank 0, nsys over one cold prompt of 83,985 tokens (code and docs; 5 chunks of 16,384 rows and one of 2,065),
+the NVTX build of this branch with the served settings; the 100 encoder layers of the 16K-row chunks. Kernels
+are counted per layer from the NVTX range they were launched in (`engine/server/tools/prefill_layers.py`, which also says how the capture was made).
+
+**A layer takes 67.0 ms** (median; 61.4-123.2). The FFN is 41.0 ms of it:
+
+| FFN part | ms a layer |
+|---|---|
+| from the FFN's start to the end of the up kernel (router, the waited all-gather, shared expert, bucketing, `k_moe_up5` 10.7) | 17.0 |
+| down, column group 0, before any combine-reduce-scatter | 2.1 |
+| downs of groups 1-3, beside the chain | 11.1 |
+| **combine-reduce-scatter chain** (4 x `k_moe_combine_rs` on the comm stream), first start to last end | **19.4**, busy 19.4: no gaps |
+| of it after the last down has ended: the main stream waits at `rs_join` | **8.5** |
+| after the chain to the FFN's end | 2.7 |
+
+So the chain is the FFN's critical path, and the downs finish 8.5 ms before it does. Other kernels a layer: the
+attention kernel 9.3 ms, the FP8 GEMMs 7.8, two all-gathers 2.5 each (5.8 a layer with the waits; the MoE input's
+alone moves ~65 MB into each rank, ~1.3 ms on two 200G rails), two `hc_boundary_kernel` 2.6 each (5.3), wo_a 3.4,
+the all-to-all 1.6 (comm stream).
+
+**K1, `DSGB10_PF_RSB=CB,8,8`** (cold prefill tok/s, the mean of two prompts; the default 32 measured three times,
+11,071-11,116):
+
+| CB | 8 | 12 | 16 | 24 | **32** | 40 | 48 |
+|---|---|---|---|---|---|---|---|
+| vs 32 | −5.6 % | −2.4 % | −1.1 % | −0.2 % | 0 | −0.2 % | −0.4 % |
+
+Fewer blocks slow the chain; more do not speed it up: it is bound by DRAM, not by its blocks or SMs. The default
+stays.
+
+**K4, `dring=9`:** −1.8 % (10,884 and 10,888 tok/s). Not used.
+
+**What this changes:**
+
+- **P1 is the lever.** The chain is 29 % of a layer and on the critical path. If it took only as long as the
+  downs beside it, a layer would be 8.5 ms shorter (+13 % prefill), the ceiling. The fp32-in-L2 design moves
+  ~0.9 GB less of the ~3.7 GB the down and the chain move a layer: about +5 to +8 %.
+- **P2 alone is worth ~0:** the downs already have 8.5 ms of slack beside the chain. Only with P1.
+- **P3:** group 0's down (2.1 ms) runs before the chain starts; a 512-column first group (~0.9 ms) starts it
+  ~1.3 ms earlier: about +2 %.
+- **P4, sized:** the two all-gathers, 5.8 ms a layer against ~2 ms of wire time, up to about +5 % if own-row work
+  hides them; `hc_boundary_kernel`, 5.3 ms a layer, about +2 to +3 % at 85 % of DRAM bandwidth.
+- K1 and K4: nothing.
+
 ## Plan: measure once, then build
 
-1. **Profile and sweep prefill (about 15 minutes with the service stopped, approved in the review).** An NVTX build
+1. **Done (above).** **Profile and sweep prefill (about 15 minutes with the service stopped, approved in the review).** An NVTX build
    (`-DDSGB10_NVTX=ON`); one 64K cold prefill at 16K-row chunks under `engine/server/run4.sh` with rank 0 under
    nsys (`WRAP=...`), for ms a layer of every part, the gaps on the comm stream (`p.cs`) between the column groups'
    combine-reduce-scatters included. In the same window: K1 (CB = 8, 12, 16, 24) on a 64K prefill each. Offline,
