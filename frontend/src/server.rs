@@ -5,7 +5,7 @@
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
+use crate::encoding::{api_tool_name, encode_prompt, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{GuardWindow, LoopGuard, StopMatcher};
@@ -300,6 +300,9 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
     pub prompt: String,
+    /// The prompt's control-token spans when the encoding tokenises by them (`--encoding 1214`):
+    /// Tokenizer::encode_spans; None: Tokenizer::encode
+    pub spans: Option<Vec<(usize, usize)>>,
     pub mode: ThinkingMode,
     pub tools: bool,
     pub stream: bool,
@@ -590,7 +593,9 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut o = EncodeOptions::new(mode);
     o.reasoning_effort = Some(&budget);
     o.encoding = cfg.encoding;
-    let (prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let (prompt, images) = encode_prompt(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let spans = cfg.encoding.tokenizes_spans().then_some(prompt.spans);
+    let prompt = prompt.text;
     if images.len() > crate::vision::MAX_IMAGES {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
@@ -630,6 +635,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let include_usage = truthy(r.get("stream_options").and_then(|s| s.get("include_usage")));
     Ok(Prepared {
         prompt,
+        spans,
         mode,
         tools: !tools.is_empty(),
         stream,
@@ -939,6 +945,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let (plan, released, prediction) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
+        let spans = p.spans.clone();
         let parts = p.prediction.clone();
         tokio::task::spawn_blocking(move || {
             // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
@@ -954,7 +961,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             }
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
-            let (plan, released) = t.plan(&text, &app2.tok, app2.cfg.tokenize_threads);
+            let (plan, released) = t.plan(&text, spans.as_deref(), &app2.tok, app2.cfg.tokenize_threads);
             (plan, released, pred)
         })
         .await
@@ -1042,8 +1049,11 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
     })?;
     let ids = {
-        let (app2, text) = (app.clone(), p.prompt.clone());
-        tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))
+        let (app2, text, spans) = (app.clone(), p.prompt.clone(), p.spans.clone());
+        tokio::task::spawn_blocking(move || match spans {
+            Some(sp) => app2.tok.encode_spans_parallel(&text, &sp, app2.cfg.tokenize_threads),
+            None => app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads),
+        })
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
     };
@@ -1546,7 +1556,7 @@ pub(crate) mod tests {
         assert_eq!(effort_budget(Some(&json!("minimal")), 75).unwrap(), 1);
         assert_eq!(effort_budget(Some(&json!("ultra")), 75).unwrap(), 95);
         // through a request, at the top level and through the aliases, in the prompt the model sees
-        for encoding in [Encoding::V41, Encoding::V41_1017] {
+        for encoding in [Encoding::V41, Encoding::V41_1017, Encoding::V41_1214] {
             let cfg = ServerConfig { encoding, ..cfg() };
             for (v, want) in [(json!("low"), 50), (json!("medium"), 75), (json!("xhigh"), 75), (json!(40), 40), (json!("40"), 40), (json!(0.3), 30)] {
                 for field in ["top", "template", "reasoning"] {
@@ -1575,7 +1585,7 @@ pub(crate) mod tests {
 
     #[test]
     fn thinking_is_off_unless_asked() {
-        for encoding in [Encoding::V41, Encoding::V41_1017] {
+        for encoding in [Encoding::V41, Encoding::V41_1017, Encoding::V41_1214] {
             // the server default: a request with no thinking field is answered in chat mode
             let cfg = ServerConfig { encoding, ..cfg() };
             let p = prepare(&cfg, &request()).unwrap();
@@ -1599,7 +1609,7 @@ pub(crate) mod tests {
 
     #[test]
     fn default_thinking_and_named_efforts() {
-        for encoding in [Encoding::V41, Encoding::V41_1017] {
+        for encoding in [Encoding::V41, Encoding::V41_1017, Encoding::V41_1214] {
             let mut cfg = cfg_thinking();
             cfg.encoding = encoding;
             let p = prepare(&cfg, &request()).unwrap();

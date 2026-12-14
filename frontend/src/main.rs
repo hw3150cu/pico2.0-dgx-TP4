@@ -15,9 +15,11 @@ fn usage() -> ! {
       --model-name NAME         deepseek-v4.1-flash-uncensored
       --max-tokens N            default and cap for max_tokens: 32768
       --effort N                reasoning effort budget when a request names none: 75
-      --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default)
-                                or 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
-                                kept across a turn's tool calls)
+      --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default),
+                                1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
+                                kept across a turn's tool calls) or 1214 (DeepSeek-V4.1-Flash-1214's:
+                                1017's prompt text; only the template's control tokens keep their
+                                ids, the same strings in messages are ordinary text)
       --thinking                thinking on when a request does not say (default off)
       --no-thinking             thinking off when a request does not say (the default; the later
                                 of --thinking and --no-thinking wins); requests can override it
@@ -62,7 +64,9 @@ fn usage() -> ! {
       --prefill-tps N           simulated prefill tokens/s: 20000
       --max-context N           1048576
   dsfront tokcheck <cases.jsonl>                      compare against reference ids ({{\"text\",\"ids\"}} per line)
-  dsfront enccheck <cases.jsonl> [--encoding E]       compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py)
+  dsfront enccheck <cases.jsonl> [--encoding E]       compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py);
+                                                      cases with ids (tools/gen_tokenize_cases.py) also check the
+                                                      tokenisation and the session table's reuse (--tokenizer)
   dsfront tokenize <file>                             print ids of a file's text
   dsfront tokbench <file>                             tokenisation throughput
   every command that tokenises takes --tokenizer PATH ({DEFAULT_TOKENIZER})"
@@ -405,9 +409,32 @@ fn tokcheck(args: &[String]) {
     }
 }
 
-/// Compare encoding.rs with encoding.py's output (tools/gen_encoding_cases.py).
+/// The token ids of a rendered prompt, as the server makes them for the encoding.
+fn prompt_ids(tok: &Tokenizer, enc: dsfront::encoding::Encoding, p: &dsfront::encoding::Prompt, threads: usize) -> Vec<u32> {
+    if enc.tokenizes_spans() {
+        tok.encode_spans_parallel(&p.text, &p.spans, threads)
+    } else {
+        tok.encode_parallel(&p.text, threads)
+    }
+}
+
+/// Where two id lists part, for a report.
+fn ids_differ(want: &[u32], got: &[u32]) -> String {
+    let k = got.iter().zip(want.iter()).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
+    let lo = k.saturating_sub(3);
+    format!(
+        "ids differ at {k} ({} wanted, {} got): want[{lo}..] {:?}, got[{lo}..] {:?}",
+        want.len(),
+        got.len(),
+        &want[lo..(k + 4).min(want.len())],
+        &got[lo..(k + 4).min(got.len())]
+    )
+}
+
+/// Compare encoding.rs with encoding.py's output (tools/gen_encoding_cases.py), and with ids in the
+/// cases (tools/gen_tokenize_cases.py) the tokenisation and the session table's reuse.
 fn enccheck(args: &[String]) {
-    use dsfront::encoding::{encode_messages, parse_message_from_completion_text, Delta, EncodeOptions, StreamParser, ThinkingMode};
+    use dsfront::encoding::{encode_prompt, parse_message_from_completion_text, Delta, EncodeOptions, StreamParser, ThinkingMode};
     use serde_json::Value;
     let path = args.get(2).unwrap_or_else(|| usage());
     let f = std::fs::File::open(path).unwrap_or_else(|e| {
@@ -416,6 +443,9 @@ fn enccheck(args: &[String]) {
     });
     let enc = encoding_opt(args);
     let (mut n_enc, mut n_parse, mut n_stream, mut n_refused, mut bad) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    // with ids: the prompts tokenised, and the session cases' requests (and how many reused ids)
+    let (mut n_ids, mut n_sessions, mut n_turns, mut n_reused, mut reused_ids, mut turn_ids) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut tok: Option<Tokenizer> = None;
     let mut rng = 0x9E3779B97F4A7C15u64;
     let mut report = |name: &str, what: String| {
         bad += 1;
@@ -428,6 +458,52 @@ fn enccheck(args: &[String]) {
         let line = line.unwrap();
         let c: Value = serde_json::from_str(&line).expect("bad json line");
         let name = c["name"].as_str().unwrap_or("?").to_string();
+        let ids_of = |v: &Value| -> Option<Vec<u32>> { v.as_array().map(|a| a.iter().map(|x| x.as_u64().unwrap() as u32).collect()) };
+        if c.get("ids").is_some() || c["kind"] == "session" {
+            tok.get_or_insert_with(|| load_tokenizer(args));
+        }
+        if c["kind"] == "session" {
+            // each request through one table, as the server plans it; its ids must be the cold ids
+            n_sessions += 1;
+            let tok = tok.as_ref().unwrap();
+            let mut table = dsfront::session::SessionTable::new(1024, 1 << 26);
+            for t in c["turns"].as_array().unwrap() {
+                n_turns += 1;
+                let mode = ThinkingMode::parse(t["thinking_mode"].as_str().unwrap()).unwrap();
+                let msgs = t["messages"].as_array().cloned().unwrap_or_default();
+                let ctx = t["context"].as_array().cloned();
+                let mut o = EncodeOptions::new(mode);
+                o.context = ctx.as_deref();
+                o.drop_thinking = t["drop_thinking"].as_bool().unwrap();
+                o.add_default_bos_token = t["add_bos"].as_bool().unwrap();
+                o.reasoning_effort = t.get("reasoning_effort");
+                o.encoding = enc;
+                let p = match encode_prompt(&msgs, &o) {
+                    Ok((p, _)) => p,
+                    Err(e) => {
+                        report(&name, format!("request {n_turns}: port raised {e:?}"));
+                        break;
+                    }
+                };
+                if Some(p.text.as_str()) != t["prompt"].as_str() {
+                    report(&name, format!("request {n_turns}: prompt differs"));
+                    break;
+                }
+                let want = ids_of(&t["ids"]).unwrap();
+                let spans = enc.tokenizes_spans().then_some(&p.spans[..]);
+                let (plan, _) = table.plan(&p.text, spans, tok, 4);
+                if plan.ids != want {
+                    report(&name, format!("request {n_turns} (reused {}): {}", plan.reused, ids_differ(&want, &plan.ids)));
+                    break;
+                }
+                n_reused += (plan.reused > 0) as usize;
+                reused_ids += plan.reused;
+                turn_ids += want.len();
+                let generated = ids_of(&t["generated"]).unwrap_or_default();
+                table.finish(plan.session_id, &p.text, &plan.ids, &generated, tok);
+            }
+            continue;
+        }
         let mode = ThinkingMode::parse(c["thinking_mode"].as_str().unwrap()).unwrap();
         match c["kind"].as_str() {
             Some("encode") => {
@@ -440,8 +516,18 @@ fn enccheck(args: &[String]) {
                 o.add_default_bos_token = c["add_bos"].as_bool().unwrap();
                 o.reasoning_effort = c.get("reasoning_effort");
                 o.encoding = enc;
-                let got = encode_messages(&msgs, &o);
-                match (got, c.get("prompt")) {
+                let got = encode_prompt(&msgs, &o);
+                if let (Ok((p, _)), Some(want)) = (&got, ids_of(&c["ids"])) {
+                    n_ids += 1;
+                    let tok = tok.as_ref().unwrap();
+                    let one = prompt_ids(tok, enc, p, 1);
+                    if one != want {
+                        report(&name, ids_differ(&want, &one));
+                    } else if prompt_ids(tok, enc, p, 8) != want {
+                        report(&name, "ids differ when encoded on 8 threads".into());
+                    }
+                }
+                match (got.map(|(p, imgs)| (p.text, imgs)), c.get("prompt")) {
                     (Ok((p, imgs)), Some(Value::String(want))) => {
                         if &p != want {
                             let k = p.chars().zip(want.chars()).position(|(a, b)| a != b).unwrap_or(p.len().min(want.len()));
@@ -534,6 +620,11 @@ fn enccheck(args: &[String]) {
         "{n_enc} encode cases, {n_parse} parse cases ({n_stream} also streamed, {n_refused} refused by the stream parser: a reserved marker in a tool name): {bad} mismatches in {:.2} s",
         t0.elapsed().as_secs_f64()
     );
+    if n_ids > 0 || n_sessions > 0 {
+        println!(
+            "  token ids: {n_ids} prompts; {n_sessions} session cases, {n_turns} requests ({n_reused} reused a kept session: {reused_ids} of {turn_ids} ids)"
+        );
+    }
     if bad > 0 {
         std::process::exit(1);
     }

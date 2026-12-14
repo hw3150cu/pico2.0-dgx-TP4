@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Serve DeepSeek-V4.1-Flash-1214 (or 1017: same format) on four DGX Spark with engine/server/service.sh (run on rank 0).
+# Serve DeepSeek-V4.1-Flash-1214 (or 1017, with ENCODING=1017) on four DGX Spark with engine/server/service.sh (run on rank 0).
 #
 #   scripts/start.sh serve | stop | stop-forget | status | restart | logs [N]
 #
@@ -11,6 +11,8 @@
 #   API_KEY_FILE bearer key file, mode 600                          [~/dsgb10/api-key]
 #   KEYLESS=1    no API key (refused unless ADDR is loopback)       [0]
 #   MODEL_NAME   served model id                                    [deepseek-v4.1-flash]
+#   ENCODING     dsfront's chat encoding: 1214 (DeepSeek-V4.1-Flash-1214's tokenisation by control-token
+#                spans), 1017 (for the 1017 checkpoint) or v4.1  [1214]
 #   SLOTS, BIG_SLOTS  concurrent sessions, of them 1M-context ones  [8, 4]
 #   VISION_ADDR  host:port of the optional image encoder (tools/vision, scripts/vision.sh) [unset: text only]
 #   EXTRA_ENGINE_ARGS  more engine flags, e.g. "--setenv DSGB10_FOO=1"
@@ -34,7 +36,7 @@ serve_env() {
   if [ "${KEYLESS:-0}" = 1 ]; then export DSGB10_KEYLESS=1
   else export DSGB10_KEY_FILE=${API_KEY_FILE:-$HOME/dsgb10/api-key}; fi
 
-  local front="--tokenizer $CKPT/tokenizer.json --model-name ${MODEL_NAME:-deepseek-v4.1-flash} --encoding 1017"
+  local front="--tokenizer $CKPT/tokenizer.json --model-name ${MODEL_NAME:-deepseek-v4.1-flash} --encoding ${ENCODING:-1214}"
   front+=" --table-sessions 1024 --table-tokens 33554432"
   [ -n "${VISION_ADDR:-}" ] && front+=" --vision-addr $VISION_ADDR --max-image-rows-in-flight 40000"
   export DSGB10_FRONT_ARGS="$front"
