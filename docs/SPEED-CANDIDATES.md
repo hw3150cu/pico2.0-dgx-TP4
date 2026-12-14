@@ -63,27 +63,46 @@ routed up 12.2 ms (9.7 with `DSGB10_UPV=53`), routed down 7.5 ms, shared expert 
 
 ## Left to try
 
+Revised after the review of PR #2: four knobs the engine already has come first, P3 moves ahead of P1 and P2,
+and P1 and P2 wait for this build's profile.
+
+### Knobs already in the engine (no new kernel; each keeps the bits)
+
+| # | Knob | Phase | Why | What to run |
+|---|---|---|---|---|
+| K1 | `DSGB10_PF_RSB=CB,RB,AB`: blocks of the combine-reduce-scatter (default 32), of a fused chunk's reduce-scatter (8) and of wo_a's all-to-all (8) | prefill | the combine-reduce-scatter runs 32 blocks of 256 threads on the comm stream beside the next column group's down kernel on a 48-SM GPU: it may hold SMs the down kernel needs while it waits for the wire | CB = 8, 12, 16, 24 (and 32) at 64K and 256K cold prefill. AB was parsed but not used (the all-to-all took `kRsBlocks`); wired here, default unchanged |
+| K2 | `DSGB10_WIDE_EXACT_GQ=0,2,4`: the exact wide body's MoE row groups a pass | decode c9-c16 | since #25 every wide step runs the exact body; c16 was 359.7 with 16 slots alone and 348.9 with the exact body (−3 %, one run each) | GQ = 2 and 4, decode c8 / c16, consistency test |
+| K3 | `DSGB10_AR_BULK=F,A`: rows from which the FFN and attention all-reduces run as the bulk chain (default 17,17: wide steps only; needs `DSGB10_WIDE_AR`, set) | decode c2-c8 | on the switched fabric (`RING_DIRECT=2`) the bulk chain may pay off for 9-16-row steps too; the same sums in the same order (`ops.h`) | 9,9 and 12,12, decode c2 / c4 / c8, consistency test |
+| K4 | `k_moe_down_g`'s 9-step weight ring (`k_moe_down_g<9>`, compiled, not reachable before) | prefill | how much of P2 a deeper weight ring alone gives | `DSGB10_PF_TUNE=hc,small,down,dring=9` (the `dring` item is added here): `bench_kernels` at 16K rows, then prefill |
+
+### New work
+
 | # | Candidate | Phase | Evidence | Expected | Effort | Verification |
 |---|---|---|---|---|---|---|
-| P1 | **MoE down and combine-reduce-scatter**: cut the bf16 outputs' DRAM round trip and the main stream's wait for the last column group, keeping every sum's order (the down GEMM's K order, the combine's ascending expert order, rank order in the reduce-scatter) | prefill | 21.6 ms a layer at 16K rows, 6.6 ms of it waited (upstream nsys); the chain is DRAM-bound | +5 to +10 % if the chain gets to ~14 ms; the design is not proven yet | high: a new kernel or kernel pair | `test_kernels` / `bench_kernels` bitwise against `k_moe_down_g` + `moe_combine_rs`; then the fleet round |
-| P2 | **Down kernel compute**: `k_moe_down_g` runs at 77 TFLOPS against up5's 120 (the up kernel's 4-stage weight ring) | prefill | 7.5 ms a layer at 16K rows (580 GFLOP) | ~+4 % alone (7.5 -> ~4.8 ms); part of P1's gain if built together | medium-high | as P1 |
-| P3 | **Column groups**: a smaller first group starts the reduce-scatter chain earlier | prefill | upstream's model: −0.45 ms a layer at 8K rows | ~+1 % | low | bitwise (same sums), fleet round |
-| P4 | **Three small overlaps**: own-row work under the two waited all-gathers; wo_a and its all-to-all in two halves of rows; `hc_boundary_p` at 67 % of DRAM bandwidth | prefill | ~2 ms a layer at 8K rows (upstream) | +2 to +3 % | medium | bitwise, fleet round |
-| D1 | **Wide-step cost model at 9-16 streams**: `DSGB10_WIDE_COST` was fitted for up to 8 streams; at 16 streams, 64 rows a step leave 3 drafts a stream | decode c9-c16 | c16 348.9 tok/s with the 8-stream fit | unknown, a sweep decides | low: settings only | consistency test, decode c8 / c16 |
-| D2 | **Draft settings on 1214**: `DSGB10_DRAFT1`, `DSGB10_DRAFT_MAX`, `DSGB10_DRAFT_DYN`, `DSGB10_GCOUPLE` were tuned on 1017; the drafter (DSpark, the MTP layers) is part of the checkpoint, so 1214 brings its own | decode c1-c8 | its acceptance on 1214 not measured | 0 to +3 %, a sweep decides | low: settings only | consistency test, decode c1-c8 |
+| P3 | **Uneven column groups**: today 4 x 1280 columns, so the first group's down (25 % of the down work) runs before any combine-reduce-scatter starts. For example 512 / 1536 / 1536 / 1536 (multiples of 128, still 4 passes over the h rows): 10 % before the chain starts. Or 512 / 1280 / 1280 / 1280 / 768 to shorten both ends, for one more pass over h (56 MB) | prefill | at 16K rows the first group's down is ~1.9 ms before the chain starts, and the main stream waits 6.6 ms for the last link (upstream nsys) | +1.5 to +2.5 % (~1.1 ms a layer), sized by the profile: shrink the first group if the chain is the critical path, the last one if the down is | low (~20 lines) | every column is summed alone, so the bits stay; consistency test, prefill |
+| P4 | **Three small overlaps**: own-row work under the two waited all-gathers; wo_a and its all-to-all in two halves of rows; `hc_boundary_p` at 67 % of DRAM bandwidth | prefill | ~2 ms a layer at 8K rows (upstream) | +2 to +3 %; only the items the profile shows at 1 ms a layer or more | medium | bitwise, prefill |
+| P1 | **Down and combine without the bf16 round trip**: at 16K rows the six experts' bf16 outputs (`dout`, 98,304 x 5,120) go to DRAM and back, 2.01 GB a layer. Fusing the combine into the down kernel cannot hold at 16K (a 128-column slice of `dout` is 25.1 MB, over the L2; 40 passes over the h rows are 2.26 GB; four 4K-row sub-chunks re-read w2 four times, 2.30 GB). A design that can: accumulate each row's fp32 sum for a 256-column slice in L2 (16.8 MB), 20 passes over h (1.13 GB): ~0.9 GB a layer less | prefill | down 1.81 GB + combine-reduce-scatter 1.89 GB = 3.70 GB a layer, ~15.7 ms at 236 GB/s; 6.6 ms waited at `rs_join` (upstream nsys) | +5 to +6 % (~3.5-4 ms a layer), if the sum stays in ascending expert order (the bits) without a stall on each row | high | bitwise against `k_moe_down_g` + `moe_combine_rs`; then the fleet round |
+| P2 | **Down kernel compute** (77 TFLOPS against up5's 120) | prefill | 7.5 ms a layer at 16K rows on one GB10 | ~+1 % alone if the combine-reduce-scatter chain is the critical path (only the first group's down is exposed); up to ~+4 % only if the profile shows the down on it. K4 first | medium-high | bitwise, prefill |
+| D1 | **Wide-step cost model refit**: `DSGB10_WIDE_COST=24,2.2,57,1.1` was fitted on the plain wide body; since #25 every wide step runs the exact body (`DSGB10_WIDE_EXACT=95`). Fit its four numbers to measured GPU ms by rows (R = 1..64) instead of sweeping blind; with K2 and `DSGB10_WIDE_SMIN` | decode c4-c16 | `kMaxRows = 64` caps c16 at 3 drafts a stream whatever the model, so the fit tunes which bucket a step takes | unknown; the fit and one decode run decide | low (settings) | consistency test, decode c4 / c8 / c16 |
+| D2 | **Draft settings on 1214**: `DSGB10_DRAFT1`, `DSGB10_DRAFT_MAX`, `DSGB10_DRAFT_DYN` swept greedy (T = 0, as sparkDash decodes); `DSGB10_GCOUPLE` acts only on sampled requests (the Gumbel path, `DSGB10_GSAMPLE=1`), so it is swept apart, at T = 1.0, top_p 1.0 | decode c1-c8 | tuned on 1017; the drafter is part of the checkpoint, and 1214 brings its own | 0 to +3 % | low (settings) | consistency test, decode c1-c8 (greedy) and sampled |
 
 Not listed: the confidence gate refit (at most about +1 % at one stream, nothing at 2+), faster decode GEMVs (a few
 per cent of headroom at most, and the coded-weight attempt was par), and anything that changes tokens.
 
 ## Plan: measure once, then build
 
-1. **Profile this build once** (prefill): an NVTX build (`-DDSGB10_NVTX=ON`), one 64K cold prefill at 16K-row
-   chunks under `engine/server/run4.sh` with rank 0 under nsys (`WRAP=...`). About 15 minutes with the service
-   stopped. Output: ms a layer for every part above, on this tree's kernels. It sizes P1-P4 here instead of
-   from upstream's 8K build, and settles which to build.
-2. **Sweep the settings** (decode, D1 and D2) in one session: each configuration one restart and one decode run
-   (about 3 minutes), the consistency test on the best ones.
-3. **Build the top prefill lever** offline and check it bitwise on one box (`test_kernels`, `bench_kernels`), with
-   no fleet runs while iterating.
-4. **One fleet round** for everything that passed: decode c1-c16, prefill 8K-256K, the consistency test, the
-   quality pilot. Results into README, Measured.
+1. **Profile and sweep prefill (about 15 minutes with the service stopped, approved in the review).** An NVTX build
+   (`-DDSGB10_NVTX=ON`); one 64K cold prefill at 16K-row chunks under `engine/server/run4.sh` with rank 0 under
+   nsys (`WRAP=...`), for ms a layer of every part, the gaps on the comm stream (`p.cs`) between the column groups'
+   combine-reduce-scatters included. In the same window: K1 (CB = 8, 12, 16, 24) on a 64K prefill each. Offline,
+   no fleet: K4 (`dring=9`) in `bench_kernels` at 16K rows.
+2. **Decode sweep, one session (D1, D2, K2, K3).** GPU ms by rows with the exact wide body, and a `DSGB10_WIDE_COST`
+   fit from them; then each candidate one restart and one decode run (about 3 minutes): the fit, GQ = 2 / 4,
+   AR_BULK = 9,9 / 12,12, and the draft settings at T = 0; `DSGB10_GCOUPLE` at T = 1.0. The consistency test on
+   the best.
+3. **Cheap prefill first.** P3 (column groups sized from the profile), the best K1, and the P4 items the profile
+   shows at 1 ms a layer or more.
+4. **P1 and P2 only if worth it.** Build them only if, after step 3, the down and combine-reduce-scatter chain
+   still leaves 4-5 ms a layer to win; offline, checked bitwise on one box.
+5. **One fleet round** for everything that passed: decode c1-c16, prefill 8K-256K, the consistency test, the
+   quality pilot (MMLU-Pro, tracking). Results into README, Measured.
