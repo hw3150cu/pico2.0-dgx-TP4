@@ -298,10 +298,12 @@ def handle(req):
     limit, total = row_limit(req), 0
     global _cache_bytes
     out, blobs = [], []
-    with _lock:
-        for k, r in enumerate(recs, 1):
-            raw = fetch(r)
-            key = hashlib.sha256(raw).digest()
+    for k, r in enumerate(recs, 1):
+        # the fetch (an http(s) URL: up to 20 s) and the hash outside the lock: another request's cache
+        # hits and encodes go on meanwhile
+        raw = fetch(r)
+        key = hashlib.sha256(raw).digest()
+        with _lock:
             hit = _cache.get(key)
             if hit is not None:  # the rows of an image already sent: no ViT, no rows copied again
                 total += hit["rows"]
@@ -327,12 +329,11 @@ def handle(req):
             ms = 1e3 * (time.time() - t0)
             blob = span.view(torch.int16).cpu().numpy().tobytes()
             blobs.append(blob)
-            h = hashlib.sha256(raw).digest()
-            out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
+            out.append({"rows": span.shape[0], "hash": int.from_bytes(key[:8], "little"), "grid": g, "ms": round(ms, 1),
                         "bytes": len(raw)})
             log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
             if a.cache_mb > 0 and key not in _cache and len(blob) <= (a.cache_mb << 20):
-                _cache[key] = {"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g,
+                _cache[key] = {"rows": span.shape[0], "hash": int.from_bytes(key[:8], "little"), "grid": g,
                                "blob": blob}
                 _cache_bytes += len(blob)
                 while _cache_bytes > (a.cache_mb << 20) and _cache:

@@ -81,6 +81,39 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(len(self.enc.calls), 4)
         self.assertLessEqual(self.enc._cache_bytes, 1 << 20, "the budget always holds")
 
+    def test_a_slow_fetch_does_not_hold_up_a_cache_hit(self):
+        """Review of PR #1: the fetch (an http(s) URL, up to 20 s) runs outside the lock, so another
+        request's cached image is answered meanwhile."""
+        import threading
+        self.enc.handle({"images": [image(40)]})  # cached
+        release, fetching = threading.Event(), threading.Event()
+        real = self.enc.fetch
+
+        def fetch(record, *args, **kw):
+            if record.get("url") == "https://example.invalid/slow.png":
+                fetching.set()
+                release.wait(10)
+                return b"30"
+            return real(record, *args, **kw)
+
+        self.enc.fetch = fetch
+        try:
+            slow = threading.Thread(target=self.enc.handle, args=({"images": [{"url": "https://example.invalid/slow.png"}]},))
+            slow.start()
+            self.assertTrue(fetching.wait(5))
+            done = []
+            hit = threading.Thread(target=lambda: done.append(self.enc.handle({"images": [image(40)]})))
+            hit.start()
+            hit.join(5)
+            self.assertTrue(done, "the cache hit waited for the other request's fetch")
+            self.assertTrue(done[0][0][0]["cached"])
+            release.set()
+            slow.join(5)
+            self.assertFalse(slow.is_alive())
+        finally:
+            release.set()
+            self.enc.fetch = real
+
     def test_the_cache_is_off_at_budget_zero(self):
         enc = load_encoder(max_rows=40000, cache_mb=0)
 
