@@ -106,6 +106,14 @@ struct StoreConfig {
                                       // a completion once 8 are pending or after 200 us). The engine takes
                                       // it from the fleet file's RANK<r>_ENGRAM_READ_BATCH
   int cpu = -1;                       // pin the worker to this CPU (best: an otherwise idle X925 core)
+  // io-wq (upstream PR #37; opt-in here, DSGB10_IOWQ_AFF=1): with cpu >= 0, the ring's io-wq workers run
+  // on the CPUs the worker's thread may use except cpu and iowq_avoid (the engine's other pinned
+  // threads). A read the kernel cannot issue inline (every read on a filesystem without IOCB_NOWAIT, ZFS
+  // among them) runs on such a worker, and the workers inherit the submitter's affinity: left alone,
+  // every one of them shares cpu with the spinning worker. On ext4 the reads issue inline and the mask
+  // is set and unused. false: the affinity is left as it was.
+  bool iowq_aff = false;
+  std::vector<int> iowq_avoid;
 };
 
 // One Engram layer's rows for n_pos positions. The store fills the records it owns, packed in

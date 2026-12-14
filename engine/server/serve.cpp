@@ -84,7 +84,6 @@ namespace {
 
 // Image rows plus room for a 1M-token prompt and framing; matches frontend/src/protocol.rs.
 constexpr uint32_t kMaxFrame = fe::kMaxImages * fe::kMaxImageRows * fe::kImageDim * 2u + (8u << 20);
-constexpr int kIoCpu = 12;
 
 std::atomic<bool> g_stop{false};
 bool g_prof = false;  // rank 0 opened nsys's capture range (--profile-from-req)

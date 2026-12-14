@@ -134,6 +134,19 @@ chunks. A call that turns out malformed or is cut off (`max_tokens`, a stop stri
 event, as without the flag, but its client has already seen the call start and part of its arguments, which do not
 parse as JSON (they lack at least the closing brace).
 
+### Engram reads on ZFS (optional)
+
+The Engram store's reader thread is pinned to one core (`DSGB10_ENGRAM_CPU`, 3 in `scripts/start.sh`). A read the
+kernel cannot issue inline goes to an io_uring io-wq worker, and those inherit the reader's affinity, so on a
+filesystem without `IOCB_NOWAIT` (ZFS among them; every read takes that path there) all Engram reads share that
+one core. `IOWQ_AFF=1 scripts/start.sh serve` (engine `DSGB10_IOWQ_AFF=1`; upstream PR #37, opt-in here) sets
+`IORING_REGISTER_IOWQ_AFF` after the reader's first submit, to the CPUs it may use except its own and those the
+engine's other pinned threads hold as configured (`DSGB10_PROXY_CPU`, `DSGB10_MAIN_CPU`, serve's I/O threads on
+CPU 12, the probe ring with `--wave-probe`). Rank logs say `engram: rank N: worker on CPU 3, io-wq workers on CPUs
+...`. On ext4 reads issue inline and the setting has no effect. The PR measured, on ZFS, 1 KiB O_DIRECT random
+reads at depth 128 going from 19.5k/s to 241k/s and cold prefill from about 4.7k to 9.35k tok/s. Workers that the
+first submit already started keep the reader's core until they exit when idle.
+
 `python3 scripts/compare_ckpt.py <old> <new>` checks that two checkpoints have the same tensor names, dtypes and
 shapes, and reports which weights changed.
 

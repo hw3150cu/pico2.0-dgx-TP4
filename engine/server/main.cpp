@@ -607,11 +607,13 @@ int main(int argc, char** argv) {
   ro.rank = a.rank;
   if (a.ring_cap) ro.cap = a.ring_cap;
   ro.proxy_cpu = env_cpu("DSGB10_PROXY_CPU", ro.proxy_cpu);  // pico-core
+  const int main_cpu = env_cpu("DSGB10_MAIN_CPU", 15);       // pico-core: pinned after the ready barrier
   comm::Ring ring(ro);
   std::unique_ptr<comm::Ring> ring2;
+  const int ring2_proxy_cpu = 6;
   if (a.wave_probe) {
     comm::Options r2 = ro;
-    r2.port = ro.port + 1, r2.proxy_cpu = 6;
+    r2.port = ro.port + 1, r2.proxy_cpu = ring2_proxy_cpu;
     ring2 = std::make_unique<comm::Ring>(r2);
   }
   std::printf("rank %d: ring up after %.1f s\n", a.rank, now_s() - t0);
@@ -661,6 +663,12 @@ int main(int argc, char** argv) {
     sc.shard[0] = a.shard[0];
     sc.shard[1] = a.shard[1];
     sc.cpu = env_cpu("DSGB10_ENGRAM_CPU", 9);  // pico-core
+    // io-wq affinity (upstream PR #37), opt-in: DSGB10_IOWQ_AFF=1. The workers avoid the CPUs the engine's
+    // other pinned threads hold, as in effect here: the ring's proxy (DSGB10_PROXY_CPU), the probe ring's
+    // (--wave-probe), serve's I/O threads (srv::kIoCpu) and the main thread (DSGB10_MAIN_CPU)
+    sc.iowq_aff = env_cpu("DSGB10_IOWQ_AFF", 0) == 1;
+    for (int c : {ro.proxy_cpu, ring2 ? ring2_proxy_cpu : -1, a.mode == "serve" ? srv::kIoCpu : -1, main_cpu})
+      if (c >= 0) sc.iowq_avoid.push_back(c);
     sc.cache_bytes = (size_t)a.engram_cache_mib << 20;
     sc.read_batch = a.engram_read_batch;  // the fleet file's, for this rank's SSD
     store = std::make_unique<engram::Store>(sc, *emap);
@@ -752,7 +760,7 @@ int main(int argc, char** argv) {
     }
   }
   ring.barrier();
-  pin_self(env_cpu("DSGB10_MAIN_CPU", 15));  // pico-core
+  pin_self(main_cpu);  // pico-core: DSGB10_MAIN_CPU
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
 
   Watchdog wd(a.step_timeout_s, ring);

@@ -20,6 +20,8 @@
 #     VISION_DIR    the vision tower, extracted from CKPT here if it is not yet             [$CKPT-vision]
 #     VISION_PORT   the encoder's port on 127.0.0.1                                         [18950]
 #   VISION_ADDR  host:port of an image encoder run apart (scripts/vision.sh), instead of VISION=1 [unset]
+#   IOWQ_AFF=1   the Engram reader's io-wq workers off the engine's pinned CPUs (DSGB10_IOWQ_AFF=1): for
+#                Engram files on ZFS, whose reads never issue inline; no effect on ext4      [0]
 #   EXTRA_ENGINE_ARGS  more engine flags, e.g. "--setenv DSGB10_FOO=1"
 #   EXTRA_FRONT_ARGS   more dsfront flags, e.g. "--stream-tool-args"
 #
@@ -80,7 +82,9 @@ serve_env() {
   --setenv DSGB10_EXACT_SOLO=136 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1 \
   --setenv DSGB10_PROXY_CPU=2 --setenv DSGB10_ENGRAM_CPU=3 --setenv DSGB10_END_EARLY=1 \
   --setenv DSGB10_UPV=53 \
-  --interleave-pct 0 --prefill-rows 16384 --snap-every 2048 ${EXTRA_ENGINE_ARGS:-}"
+  --interleave-pct 0 --prefill-rows 16384 --snap-every 2048"
+  [ "${IOWQ_AFF:-0}" = 1 ] && DSGB10_ENGINE_ARGS+=" --setenv DSGB10_IOWQ_AFF=1"
+  DSGB10_ENGINE_ARGS+=" ${EXTRA_ENGINE_ARGS:-}"
 }
 
 # VISION=1: the image encoder's command for service.sh (DSGB10_VISION_CMD), a container in the
