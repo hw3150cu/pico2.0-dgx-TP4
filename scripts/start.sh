@@ -117,6 +117,7 @@ restart)     serve_env; exec bash "$SVC" restart ;;
 stop)        exec bash "$SVC" stop ;;
 stop-forget) exec bash "$SVC" stop --forget ;;
 status)      exec bash "$SVC" status ;;
-logs)        tail -n "${2:-50}" -f ~/dsgb10/service/logs/front.log ;;
+logs)        . "$ROOT/engine/server/fleet.sh" && fleet_load "$FLEET" || exit 2
+             tail -n "${2:-50}" -f "$(fleet_local "$FLEET_SERVICE_DIR")/logs/front.log" ;;
 *) echo "usage: $0 serve|stop|stop-forget|status|restart|logs [n]" >&2; exit 2 ;;
 esac
