@@ -114,6 +114,16 @@ there (that one, or one left behind) makes the service's encoder fail to start u
 and `service.sh start` refuses a port something already listens on. The encoder takes about 1.3 GiB of rank 0's
 GPU memory and stays up while the ring is lent.
 
+Image turns get the prefix reuse text turns get (upstream PR #41): a request with images is planned against the
+session table and kept (`kFlagKeep`), and a shared prefix is reused only where the session's ids are the prompt's
+own and every image inside it has the same position, rows and hash (two images of one size spell the same ids; an
+encoder that sends no hash is never reused past its images). The engine sends only the spans past the reused prefix
+to the other ranks. The encoder keeps each image's rows by sha256 (`vision_encoder.py --cache-mb N`, default 1024;
+0: off), so an image a conversation re-sends every turn is not encoded again. Image sessions now count against the
+session table and the engine's session store like text sessions of the same length. The saved session table
+(`--table-file`) is now format `DSFT0002` (sessions carry their image spans); a `DSFT0001` table from before is
+still read.
+
 `python3 scripts/compare_ckpt.py <old> <new>` checks that two checkpoints have the same tensor names, dtypes and
 shapes, and reports which weights changed.
 
