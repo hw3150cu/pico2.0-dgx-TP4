@@ -43,6 +43,12 @@ struct Session {
     last_used: u64,
     /// Unix time of its last request: a saved table leaves out what is older than its limit.
     t_used: u64,
+    /// While its request runs: the session it forks from (0: none), which stays until the request ends.
+    parent: u64,
+    /// Requests in flight that fork from this session: while there are any, it is not evicted (upstream
+    /// PR #29: a parent evicted in its child's own plan reached the engine as a RELEASE before the SUBMIT,
+    /// and the child prefilled from nothing).
+    pins: u32,
 }
 
 pub struct Plan {
@@ -395,7 +401,7 @@ impl SessionTable {
             if at != text.len() || !spells(&ids, &spans, tok, text.as_bytes()) {
                 continue; // another tokenizer's ids
             }
-            got.insert(id, Session { text: text.to_string(), ids, ends, spans, prompt_len, busy: false, last_used, t_used });
+            got.insert(id, Session { text: text.to_string(), ids, ends, spans, prompt_len, busy: false, last_used, t_used, parent: 0, pins: 0 });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -532,12 +538,28 @@ impl SessionTable {
             busy: false,
             last_used: clock,
             t_used: 0,
+            parent: 0,
+            pins: 0,
         });
         s.busy = true;
         s.last_used = clock;
         s.t_used = unix_now();
+        if plan.base_session_id != 0 {
+            s.parent = plan.base_session_id;
+            if let Some(b) = self.sessions.get_mut(&plan.base_session_id) {
+                b.pins += 1;
+            }
+        }
         let released = self.evict(plan.session_id);
         (plan, released)
+    }
+
+    /// The request of `session_id` has ended: the session it forked from may go again.
+    fn unpin_parent(&mut self, session_id: u64) {
+        let parent = self.sessions.get_mut(&session_id).map_or(0, |s| std::mem::take(&mut s.parent));
+        if let Some(b) = self.sessions.get_mut(&parent) {
+            b.pins = b.pins.saturating_sub(1);
+        }
     }
 
     /// Record what the session holds after a request: the prompt and the generated ids.
@@ -555,6 +577,7 @@ impl SessionTable {
         generated: &[u32],
         tok: &Tokenizer,
     ) {
+        self.unpin_parent(session_id);
         let Some(s) = self.sessions.get_mut(&session_id) else { return };
         let gen_bytes = tok.decode_bytes(generated);
         let mut text = prompt_text.to_string();
@@ -577,10 +600,12 @@ impl SessionTable {
     /// The request failed: forget the session (the engine's copy is in an unknown state; the
     /// caller releases it).
     pub fn abandon(&mut self, session_id: u64) {
+        self.unpin_parent(session_id);
         self.sessions.remove(&session_id);
     }
 
-    /// Drop least recently used idle sessions over the limits; returns their ids.
+    /// Drop least recently used idle sessions over the limits; returns their ids. A session a request
+    /// in flight forks from stays.
     fn evict(&mut self, keep: u64) -> Vec<u64> {
         let mut out = Vec::new();
         loop {
@@ -588,7 +613,7 @@ impl SessionTable {
             if self.sessions.len() <= self.max_sessions && total <= self.max_tokens {
                 return out;
             }
-            let victim = self.sessions.iter().filter(|(&id, s)| id != keep && !s.busy).min_by_key(|(_, s)| s.last_used).map(|(&id, _)| id);
+            let victim = self.sessions.iter().filter(|(&id, s)| id != keep && !s.busy && s.pins == 0).min_by_key(|(_, s)| s.last_used).map(|(&id, _)| id);
             match victim {
                 Some(id) => {
                     self.sessions.remove(&id);
@@ -677,6 +702,43 @@ mod tests {
         assert_ne!(plan3.session_id, plan.session_id);
         assert_eq!(plan3.base_session_id, plan.session_id);
         assert_eq!(tok.decode(&plan3.ids), p3);
+    }
+
+    /// Upstream PR #29: at the table's limit, the least recently used session can be the one a new
+    /// request forks from. It is not evicted by that request's own plan (the RELEASE would reach the
+    /// engine before the SUBMIT, and the fork would prefill from nothing), nor while the request runs;
+    /// once it has ended, the parent is an ordinary idle session again.
+    #[test]
+    fn a_fork_parent_stays_while_its_child_runs() {
+        let tok = crate::tokenizer::test_tokenizer();
+        let sys = "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant who answers briefly and well, in plain words.";
+        let conv = |msg: &str| format!("{sys}<｜User｜>{msg}<｜Assistant｜></think>");
+        let mut t = SessionTable::new(2, 1 << 20);
+        let a = conv("the first conversation, which the others do not continue");
+        let (pa, _) = t.plan(&a, None, &tok, 1);
+        t.finish(pa.session_id, &a, &pa.ids, &tok.encode("One."), &tok);
+        let b = "<｜begin▁of▁sentence｜><｜User｜>an unrelated conversation that shares only its first marker<｜Assistant｜></think>";
+        let (pb, _) = t.plan(b, None, &tok, 1);
+        assert_eq!(pb.base_session_id, 0);
+        t.finish(pb.session_id, b, &pb.ids, &tok.encode("Two."), &tok);
+        // a third conversation forks from the first, the least recently used: the other one goes
+        let c = conv("a third conversation, a fork of the first one's system prompt");
+        let (pc, released) = t.plan(&c, None, &tok, 1);
+        assert_eq!(pc.base_session_id, pa.session_id);
+        assert!(pc.reused > 0);
+        assert_eq!(released, vec![pb.session_id], "the parent of the request being planned stays");
+        // while the fork runs, a fourth request cannot evict its parent either
+        let d = "<｜begin▁of▁sentence｜><｜User｜>a fourth one, unrelated again, while the third still runs<｜Assistant｜></think>";
+        let (pd, released) = t.plan(d, None, &tok, 1);
+        assert!(released.is_empty(), "the parent and two requests in flight: nothing can go");
+        assert!(t.sessions.contains_key(&pa.session_id));
+        // the fork ends: its parent can go again
+        t.finish(pc.session_id, &c, &pc.ids, &tok.encode("Three."), &tok);
+        t.abandon(pd.session_id);
+        assert_eq!(t.sessions[&pa.session_id].pins, 0);
+        let e = "<｜begin▁of▁sentence｜><｜User｜>a fifth one, unrelated, after the fork has ended<｜Assistant｜></think>";
+        let (_, released) = t.plan(e, None, &tok, 1);
+        assert_eq!(released, vec![pa.session_id], "an idle parent is the least recently used again");
     }
 
     #[test]
