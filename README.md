@@ -124,6 +124,16 @@ session table and the engine's session store like text sessions of the same leng
 (`--table-file`) is now format `DSFT0002` (sessions carry their image spans); a `DSFT0001` table from before is
 still read.
 
+### Streaming tool calls in pieces (optional)
+
+By default a stream carries each tool call in one chunk, once the call is complete. With `--stream-tool-args`
+(`EXTRA_FRONT_ARGS=--stream-tool-args scripts/start.sh serve`; upstream PR #7) a stream carries the call's id and
+name as soon as the name has parsed, then its arguments as they arrive, as OpenAI streams them. The arguments are
+the same bytes either way, answers that are not streamed are unchanged, and reasoning and content are the same
+chunks. A call that turns out malformed or is cut off (`max_tokens`, a stop string) ends the stream with an error
+event, as without the flag, but its client has already seen the call start and part of its arguments, which do not
+parse as JSON (they lack at least the closing brace).
+
 `python3 scripts/compare_ckpt.py <old> <new>` checks that two checkpoints have the same tensor names, dtypes and
 shapes, and reports which weights changed.
 

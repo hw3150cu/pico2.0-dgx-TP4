@@ -21,6 +21,7 @@
 #     VISION_PORT   the encoder's port on 127.0.0.1                                         [18950]
 #   VISION_ADDR  host:port of an image encoder run apart (scripts/vision.sh), instead of VISION=1 [unset]
 #   EXTRA_ENGINE_ARGS  more engine flags, e.g. "--setenv DSGB10_FOO=1"
+#   EXTRA_FRONT_ARGS   more dsfront flags, e.g. "--stream-tool-args"
 #
 # The engine settings are upstream's README "run it" block, minus DSGB10_OEA (a lossy expert re-route),
 # plus END_EARLY (upstream main), this tree's CPU pinning, the faster prefill MoE up kernel (DSGB10_UPV=53),
@@ -50,7 +51,7 @@ serve_env() {
   elif [ -n "${VISION_ADDR:-}" ]; then
     front+=" --vision-addr $VISION_ADDR --max-image-rows-in-flight 40000"
   fi
-  export DSGB10_FRONT_ARGS="$front"
+  export DSGB10_FRONT_ARGS="$front ${EXTRA_FRONT_ARGS:-}"
 
   local fabric=""
   case ${FABRIC:-ring} in
