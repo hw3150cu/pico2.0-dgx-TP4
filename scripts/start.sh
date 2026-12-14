@@ -13,7 +13,7 @@
 #   MODEL_NAME   served model id                                    [deepseek-v4.1-flash]
 #   ENCODING     dsfront's chat encoding: 1214 (DeepSeek-V4.1-Flash-1214's tokenisation by control-token
 #                spans), 1017 (for the 1017 checkpoint) or v4.1  [1214]
-#   SLOTS, BIG_SLOTS  concurrent sessions, of them 1M-context ones  [8, 4]
+#   SLOTS, BIG_SLOTS  concurrent sessions, of them 1M-context ones  [16, 4]
 #   VISION=1     images: service.sh runs the image encoder (tools/vision) in a container on rank 0 beside
 #                dsfront, starts it again when it exits and stops it with the service      [0: text only]
 #     VISION_IMAGE  a container image with CUDA PyTorch, Pillow and safetensors (aarch64)  [required with VISION=1]
@@ -34,8 +34,9 @@
 # The engine settings are upstream's README "run it" block, minus DSGB10_OEA (a lossy expert re-route) and
 # the confidence gate (GATE=1 adds it),
 # plus END_EARLY (upstream main), this tree's CPU pinning, the faster prefill MoE up kernel (DSGB10_UPV=53),
-# 16K-row prefill chunks and the draft settings tuned on a switched fleet (PATCHES.md). Every one is
-# output-lossless.
+# 16K-row prefill chunks and the draft settings tuned on a switched fleet, 16 slots, and DSGB10_WIDE_EXACT in
+# every wide step (no DSGB10_EXACT_SOLO), so that a request decoded beside others gives the tokens it gives
+# alone (PATCHES.md #25). Every one is output-lossless.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 SVC="$ROOT/engine/server/service.sh"
@@ -68,7 +69,7 @@ serve_env() {
     ring)   fabric="" ;;
     *) echo "FABRIC must be ring or switch"; exit 2 ;;
   esac
-  export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots ${SLOTS:-8} --big-slots ${BIG_SLOTS:-4} \
+  export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots ${SLOTS:-16} --big-slots ${BIG_SLOTS:-4} \
   --setenv DSGB10_BUDGET=1 \
   --setenv DSGB10_DRAFT1=4 --setenv DSGB10_WIDE=64 \
   --setenv DSGB10_WIDE_COST=24,2.2,57,1.1 \
@@ -84,7 +85,7 @@ serve_env() {
   --setenv DSGB10_COPY=1 --setenv DSGB10_COPY_LOG=1 --setenv DSGB10_COPY_ENTER=32 \
   --setenv DSGB10_COPY_SHARED=0 --setenv DSGB10_COPY_ROWS=64 \
   --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 \
-  --setenv DSGB10_EXACT_SOLO=136 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1 \
+  --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1 \
   --setenv DSGB10_PROXY_CPU=2 --setenv DSGB10_ENGRAM_CPU=3 --setenv DSGB10_END_EARLY=1 \
   --setenv DSGB10_UPV=53 \
   --interleave-pct 0 --prefill-rows 16384 --snap-every 2048"
