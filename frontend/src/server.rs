@@ -758,6 +758,20 @@ struct Gen {
     first_token: Option<Instant>,
 }
 
+/// The loop guard leaves tool-call blocks out (issue #35): their opening as soon as the parser has
+/// seen it, every token after it until the block closes. `a..b` is the output token `id`'s text in the
+/// decoder's text. The parser's positions are in the same text: the stop matcher (StopMatcher) only
+/// holds a tail back and passes on a prefix of that text, so the parser sees its bytes later, never at
+/// other positions.
+fn guard_token(parser: &StreamParser, guarded: &mut GuardWindow, a: usize, b: usize, id: u32, bytes: &[u8]) {
+    if let Some(s) = parser.tool_call_open() {
+        guarded.cut_after(s);
+    }
+    if !parser.in_tool_span(a, b) {
+        guarded.push(id, bytes, b);
+    }
+}
+
 impl Gen {
     /// Feed engine events until something can be sent. Returns the deltas and, at the end, the
     /// finish reason and usage.
@@ -790,14 +804,7 @@ impl Gen {
                         let (pass, hit) = self.stopper.push(&text);
                         self.parser.push(&pass, out);
                         if self.app.cfg.loop_guard.is_some() {
-                            // the loop guard leaves tool-call blocks out (issue #35): their opening as
-                            // soon as the parser has seen it, every token after it until the block closes
-                            if let Some(s) = self.parser.tool_call_open() {
-                                self.guarded.cut_after(s);
-                            }
-                            if !self.parser.in_tool_span(a, self.text_len) {
-                                self.guarded.push(id, self.app.tok.token_bytes(id), self.text_len);
-                            }
+                            guard_token(&self.parser, &mut self.guarded, a, self.text_len, id, self.app.tok.token_bytes(id));
                         }
                         if hit {
                             self.stopped = Some(Finish::Stop);
@@ -1441,6 +1448,44 @@ pub(crate) mod tests {
         assert_eq!(got, args);
         assert_eq!(choice["message"]["content"], "Calling the tool.");
         assert!(v["usage"]["completion_tokens"].as_u64().unwrap() > 3000);
+    }
+
+    /// Review of PR #1, point 5: with stop strings the stop matcher holds bytes back, so the parser sees
+    /// the output later than the decoder produced it, but at the same positions. The loop guard's window
+    /// (guard_token, as Gen::next feeds it) is the same tokens with and without stop strings: the
+    /// prose's, none of the tool-call block's.
+    #[test]
+    fn guard_window_is_the_same_with_stop_strings() {
+        let tok = crate::tokenizer::test_tokenizer();
+        let table = format!("TABLE = [\n{}]\n", format!("    {}\n", "0, ".repeat(16)).repeat(8));
+        let block = crate::encoding::render_tool_calls(&[(json!("write_file"), json!({"path": "zeros.py", "content": table}))]);
+        let (before, after) = ("Calling the tool.", "Done, and more prose after it.");
+        let ids = tok.encode(&format!("{before}{block}{after}"));
+        let run = |stops: &[&str]| {
+            let mut stopper = StopMatcher::new(stops.iter().map(|s| s.to_string()).collect());
+            let mut parser = StreamParser::with_tools(ThinkingMode::Chat, true);
+            let (mut dec, mut guarded, mut out, mut text_len, mut late) = (StreamDecoder::default(), GuardWindow::default(), Vec::new(), 0, 0);
+            for &id in &ids {
+                let a = text_len;
+                let mut t = String::new();
+                dec.push(&tok, id, &mut t);
+                text_len += t.len();
+                let (pass, hit) = stopper.push(&t);
+                assert!(!hit);
+                late += (pass.len() < t.len()) as usize;
+                parser.push(&pass, &mut out);
+                guard_token(&parser, &mut guarded, a, text_len, id, tok.token_bytes(id));
+            }
+            assert_eq!(parser.tool_calls_seen(), 1);
+            (guarded.ids().to_vec(), late)
+        };
+        let (plain, _) = run(&[]);
+        assert_eq!(tok.decode(&plain), format!("{before}\n\n{after}"), "the prose and the newlines before the block");
+        // stop strings that never match, whose prefixes are the block's opening, its arguments, its
+        // close and the prose on either side: the matcher holds bytes back at each
+        let (held, late) = run(&["\n\n<｜DSML｜ calls>\nNEVER", "0, 0, 0, 0, NEVER", "</｜DSML｜ calls>NEVER", "tool.NEVER", "Done, andNEVER"]);
+        assert!(late > 100, "{late} tokens' text held back");
+        assert_eq!(held, plain);
     }
 
     /// The issue's control: 512 distinct numbers complete as a tool call (before and after the fix).

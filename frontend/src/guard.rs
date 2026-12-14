@@ -158,6 +158,11 @@ impl GuardWindow {
         self.ids.len()
     }
 
+    #[cfg(test)]
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }
