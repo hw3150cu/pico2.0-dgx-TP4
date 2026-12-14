@@ -8,6 +8,10 @@
 //! 3. each piece's bytes go through BPE: repeatedly merge the adjacent pair with the lowest merge
 //!    rank, leftmost first.
 //! Decoding maps every id back to its bytes (added tokens to their text).
+//!
+//! `encode_spans` is DeepSeek-V4.1-Flash-1214's `tokenize_prompt`: the prompt's template control
+//! tokens (spans the encoder marks) keep their ids, and the text between them is encoded as ordinary
+//! text, without matching any added token (`_literal_tokenizer`).
 
 mod pretok;
 mod unicode_tables;
@@ -213,7 +217,11 @@ pub struct Tokenizer {
     added_raw: Trie,
     added_norm: Trie,
     special: Vec<bool>,
+    /// ids of the added tokens (special or not)
+    added: Vec<bool>,
     token_ids: HashMap<String, u32>,
+    /// the added tokens' ids by their text
+    added_ids: HashMap<String, u32>,
 }
 
 /// Per-thread memo of piece → ids.
@@ -228,6 +236,8 @@ impl Default for Cache {
 }
 
 const CACHE_MAX: usize = 200_000;
+/// encode_parallel's piece of text per thread, at least; texts under twice this are encoded on one.
+const PARALLEL_CHUNK: usize = 1 << 16;
 const CACHE_MAX_PIECE: usize = 64;
 
 #[inline]
@@ -269,11 +279,15 @@ impl Tokenizer {
             token_ids.insert(s.clone(), id);
         }
         let mut special = vec![false; max_id + 1];
+        let mut added = vec![false; max_id + 1];
+        let mut added_ids = HashMap::new();
         let mut added_raw = Trie::new();
         let mut added_norm = Trie::new();
         for t in &j.added_tokens {
             id_bytes[t.id as usize] = t.content.as_bytes().to_vec().into_boxed_slice();
             special[t.id as usize] = t.special;
+            added[t.id as usize] = true;
+            added_ids.insert(t.content.clone(), t.id);
             token_ids.insert(t.content.clone(), t.id);
             if t.normalized {
                 added_norm.insert(t.content.as_bytes(), t.id);
@@ -296,7 +310,7 @@ impl Tokenizer {
             let iab = *j.model.vocab.get(&ab).ok_or_else(|| format!("merge result {ab:?} not in vocab"))?;
             merges.entry(pair_key(ia, ib)).or_insert((rank as u32, iab));
         }
-        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids })
+        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, added, token_ids, added_ids })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -309,6 +323,11 @@ impl Tokenizer {
 
     pub fn is_special(&self, id: u32) -> bool {
         self.special.get(id as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether `id` is an added token (special or not): one a literal encoding never produces.
+    pub fn is_added(&self, id: u32) -> bool {
+        self.added.get(id as usize).copied().unwrap_or(false)
     }
 
     pub fn token_bytes(&self, id: u32) -> &[u8] {
@@ -336,12 +355,61 @@ impl Tokenizer {
         self.added_raw.split(text, &mut plain, &mut |id| out_cell.borrow_mut().push(id));
     }
 
+    /// Encode `text` as ordinary text: no added token is matched, so `<｜User｜>` in it is the BPE of
+    /// its bytes (1214's `_literal_tokenizer`, a copy of the tokenizer without its added tokens).
+    pub fn encode_literal_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
+        pretokenize(text, &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
+    }
+
+    /// 1214's `tokenize_prompt`: the control-token spans of `text` (byte ranges, in order, not
+    /// overlapping) as their ids, the text between them as ordinary text (`encode_literal_with`). A
+    /// span whose text is not an added token, which the reference refuses, is encoded as text.
+    pub fn encode_spans(&self, text: &str, spans: &[(usize, usize)]) -> Vec<u32> {
+        self.encode_spans_parallel(text, spans, 1)
+    }
+
+    /// `encode_spans`, with long stretches of text encoded on several threads.
+    pub fn encode_spans_parallel(&self, text: &str, spans: &[(usize, usize)], threads: usize) -> Vec<u32> {
+        let mut cache = Cache::default();
+        let mut out = Vec::with_capacity(text.len() / 3 + 16);
+        let plain = |seg: &str, cache: &mut Cache, out: &mut Vec<u32>| {
+            if seg.len() >= 2 * PARALLEL_CHUNK && threads > 1 {
+                out.extend(self.parallel(seg, threads, true));
+            } else {
+                self.encode_literal_with(seg, cache, out);
+            }
+        };
+        let mut at = 0;
+        for &(a, e) in spans {
+            debug_assert!(at <= a && a <= e && e <= text.len());
+            plain(&text[at..a], &mut cache, &mut out);
+            match self.added_ids.get(&text[a..e]) {
+                Some(&id) => out.push(id),
+                None => self.encode_literal_with(&text[a..e], &mut cache, &mut out),
+            }
+            at = e;
+        }
+        plain(&text[at..], &mut cache, &mut out);
+        out
+    }
+
     /// Encode a long text on several threads. Cuts only where a piece boundary is certain:
     /// after a newline that is followed by a non-whitespace char.
     pub fn encode_parallel(&self, text: &str, threads: usize) -> Vec<u32> {
-        const CHUNK: usize = 1 << 16;
+        self.parallel(text, threads, false)
+    }
+
+    /// encode_parallel, or with `literal` the same for `encode_literal_with`.
+    fn parallel(&self, text: &str, threads: usize, literal: bool) -> Vec<u32> {
+        const CHUNK: usize = PARALLEL_CHUNK;
         if text.len() < 2 * CHUNK || threads <= 1 {
-            return self.encode(text);
+            let mut out = Vec::with_capacity(text.len() / 3 + 16);
+            if literal {
+                self.encode_literal_with(text, &mut Cache::default(), &mut out);
+            } else {
+                self.encode_with(text, &mut Cache::default(), &mut out);
+            }
+            return out;
         }
         let target = (text.len() / threads).max(CHUNK);
         let b = text.as_bytes();
@@ -377,7 +445,11 @@ impl Tokenizer {
                 let seg = &text[cuts[k]..cuts[k + 1]];
                 sc.spawn(move || {
                     let mut cache = Cache::default();
-                    self.encode_with(seg, &mut cache, part);
+                    if literal {
+                        self.encode_literal_with(seg, &mut cache, part);
+                    } else {
+                        self.encode_with(seg, &mut cache, part);
+                    }
                 });
             }
         });
@@ -583,4 +655,33 @@ impl StreamDecoder {
             }
         }
     }
+}
+
+/// A small tokenizer for tests that need one without a checkpoint: every byte its own token (ids
+/// 3..=258, no merges), the three special tokens at 0..=2 as in DeepSeek's (EOS is 1, as the mock
+/// engine says), and the chat template's markers as non-special added tokens from 300 on.
+#[cfg(test)]
+pub(crate) fn test_tokenizer() -> Tokenizer {
+    let b2u = bytes_to_unicode();
+    let vocab: serde_json::Map<String, serde_json::Value> =
+        (0..256usize).map(|b| (b2u[b].to_string(), serde_json::json!(b + 3))).collect();
+    let mut added = vec![
+        serde_json::json!({"id": 0, "content": "<｜begin▁of▁sentence｜>", "special": true, "normalized": false}),
+        serde_json::json!({"id": 1, "content": "<｜end▁of▁sentence｜>", "special": true, "normalized": false}),
+        serde_json::json!({"id": 2, "content": "<｜▁pad▁｜>", "special": true, "normalized": false}),
+    ];
+    let markers = [
+        "<｜System｜>", "<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜", "<｜latest_reminder｜>",
+        "<｜action｜>", "<｜query｜>", "<｜authority｜>", "<｜domain｜>", "<｜title｜>", "<｜read_url｜>",
+    ];
+    for (i, m) in markers.iter().enumerate() {
+        added.push(serde_json::json!({"id": 300 + i, "content": m, "special": false, "normalized": true}));
+    }
+    let grounding = ["<｜/polygon｜>", "<｜polygon｜>", "<｜/point｜>", "<｜point｜>", "<｜/box｜>", "<｜box｜>", "<｜/ref｜>", "<｜ref｜>"];
+    for (i, m) in grounding.iter().enumerate() {
+        added.push(serde_json::json!({"id": 320 + i, "content": m, "special": true, "normalized": false}));
+    }
+    added.push(serde_json::json!({"id": 400, "content": "<｜deepseek_image｜>", "special": false, "normalized": false}));
+    let j = serde_json::json!({"added_tokens": added, "model": {"type": "BPE", "vocab": vocab, "merges": []}});
+    Tokenizer::from_json(&j.to_string()).expect("test tokenizer")
 }

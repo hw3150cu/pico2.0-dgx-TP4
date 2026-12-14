@@ -115,6 +115,70 @@ impl LoopGuard {
     }
 }
 
+/// The output tokens the loop guard looks at: every output token except those of tool-call blocks
+/// (upstream issue #35). A tool call's arguments are data the client asked for, and repetitive data
+/// (a table of zeros, a bitmap, a generated file) is not a runaway loop; a call that never ends is
+/// ended by max_tokens and reported as an unfinished call (StreamParser). The text around the
+/// blocks, reasoning included, is guarded as before; without tool calls the window is the whole
+/// output, so the guard sees exactly what it saw before.
+#[derive(Default)]
+pub struct GuardWindow {
+    ids: Vec<u32>,
+    /// ends[i]: the length of `bytes` after ids[..=i]
+    ends: Vec<usize>,
+    bytes: Vec<u8>,
+    /// text_ends[i]: where ids[i]'s text ends in the text given to the stream parser
+    text_ends: Vec<usize>,
+    /// tokens added since the last check
+    fresh: bool,
+}
+
+impl GuardWindow {
+    /// An output token outside tool-call blocks, with its bytes and where its text ends.
+    pub fn push(&mut self, id: u32, bytes: &[u8], text_end: usize) {
+        self.ids.push(id);
+        self.bytes.extend_from_slice(bytes);
+        self.ends.push(self.bytes.len());
+        self.text_ends.push(text_end);
+        self.fresh = true;
+    }
+
+    /// A tool-call block starts at `start` in the parser's text: the tokens whose text reaches past
+    /// it (the block's opening, taken before the parser had seen all of it) leave the window.
+    pub fn cut_after(&mut self, start: usize) {
+        while self.text_ends.last().is_some_and(|&e| e > start) {
+            self.ids.pop();
+            self.ends.pop();
+            self.text_ends.pop();
+            self.bytes.truncate(self.ends.last().copied().unwrap_or(0));
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    #[cfg(test)]
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// `g.check` over the window (its last LINE_WINDOW_TOKENS tokens' text for the line rule), when
+    /// tokens were added since the last call; None otherwise.
+    pub fn check(&mut self, g: &LoopGuard) -> Option<usize> {
+        if !std::mem::take(&mut self.fresh) {
+            return None;
+        }
+        let from = self.ids.len().saturating_sub(LINE_WINDOW_TOKENS);
+        let start = if from == 0 { 0 } else { self.ends[from - 1] };
+        g.check(&self.ids, &String::from_utf8_lossy(&self.bytes[start..]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +207,26 @@ mod tests {
         let text = "line that repeats itself\n".repeat(8);
         assert_eq!(g.check(&[1, 2, 3], &text), Some(3));
         assert_eq!(g.check(&[1, 2, 3], &"short\n".repeat(8)), None);
+    }
+
+    #[test]
+    fn window_leaves_out_what_a_block_takes_back() {
+        let g = LoopGuard::default();
+        let mut w = GuardWindow::default();
+        for i in 0..10u32 {
+            w.push(i, b"ab", 2 * (i as usize + 1));
+        }
+        assert_eq!(w.check(&g), None);
+        assert_eq!(w.check(&g), None, "nothing new: no check");
+        // a block opening at byte 15 takes back the tokens whose text ends past it
+        w.cut_after(15);
+        assert_eq!((w.len(), w.bytes.len(), *w.text_ends.last().unwrap()), (7, 14, 14));
+        w.cut_after(0);
+        assert!(w.is_empty() && w.bytes.is_empty());
+        // a run of one token is still a loop when it is outside blocks
+        for i in 0..64 {
+            w.push(7, b"x", i + 1);
+        }
+        assert_eq!(w.check(&g), Some(1));
     }
 }

@@ -1,10 +1,11 @@
 # Architecture
 
-pico-core serves one model, DeepSeek-V4.1-Flash-1017, on exactly four NVIDIA DGX Spark (GB10, sm_121a,
-128 GB unified memory each) with tensor parallelism 4. Nothing in the serving path is Python, PyTorch or
-NCCL: a C++20/CUDA engine runs on every box, a Rust front end runs on rank 0, and the boxes talk over
-their own RDMA collectives. Narrowing the target this far is why the code is small: about 43,000
-non-blank lines of CUDA, C++ and Rust, against well over a million in a general engine like vLLM.
+pico 20261214 serves one model, DeepSeek-V4.1-Flash-1214 (or 1017, the same architecture), on exactly
+four NVIDIA DGX Spark (GB10, sm_121a, 128 GB unified memory each) with tensor parallelism 4. Nothing in
+the serving path is Python, PyTorch or NCCL: a C++20/CUDA engine runs on every box, a Rust front end runs
+on rank 0, and the boxes talk over their own RDMA collectives. Narrowing the target this far is why the
+code is small: about 43,000 non-blank lines of CUDA, C++ and Rust, against well over a million in a
+general engine like vLLM.
 
 Design numbers below come from upstream's design document (blaesus/dsgx10, `DESIGN.md`).
 
@@ -41,13 +42,15 @@ copies binaries to ranks 1-3, starts the four ranks and dsfront, restarts with b
    take a slot, and keeping, evicting or spilling session state (`engine/model/state.cu`, `spill.cpp`).
    Every model call is mirrored on ranks 1-3 by a command (`cmd.cpp`).
 4. **Prefill** (`engine/model/prefill.cu`, `engine/kernels/prefill*.cu`) uses CED: the 20 encoder
-   layers run over every new prompt token in chunks of up to 8192 rows on the tensor cores (MXFP8 /
-   MXFP4 block-scaled MMA), and the decoder runs once over the last 128 tokens. Engram rows are read
-   from NVMe ahead of need (`engine/engram/store.cpp`, io_uring with a hot-row cache).
+   layers run over every new prompt token in chunks of up to `--prefill-rows` rows (16384 as served)
+   on the tensor cores (MXFP8 / MXFP4 block-scaled MMA), and the decoder runs once over the last 128
+   tokens. Engram rows are read from NVMe ahead of need (`engine/engram/store.cpp`, io_uring with a
+   hot-row cache).
 5. **Decode** (`engine/model/spec.cu`): each step is one CUDA graph. The DSpark draft module
-   (`engine/dspark/`) proposes tokens, a confidence gate (`DSGB10_CF_MLP`, `data/cfmlp_cml.bin`)
-   decides how many to verify, and the TP=4 forward (`engine/model/model.cu`) checks them: routed
-   experts in `engine/kernels/moe.cu`, sparse attention and the indexer in `engine/attn/`.
+   (`engine/dspark/`) proposes tokens, a confidence gate (opt-in, `GATE=1`: `DSGB10_CF_MLP`,
+   `data/cfmlp_cml.bin`) decides how many to verify, and the TP=4 forward (`engine/model/model.cu`)
+   checks them: routed experts in `engine/kernels/moe.cu`, sparse attention and the indexer in
+   `engine/attn/`.
 6. **Sampling** (`engine/model/sample.cu`): each rank reduces its slice of the vocabulary to a few
    candidates, then every rank picks from all four in rank order, so all ranks choose the same token
    without another round trip. Temperature > 0 uses Gumbel-max noise; the pico#8 fix lives here.
@@ -104,4 +107,8 @@ A reasonable reading order: `server.rs` → `serve.cpp` → `model.cu` → `spec
 
 See [PATCHES.md](../PATCHES.md). In the map above: sampling (`sample.cu`, `dspark.cu`), the scheduler
 (`serve.cpp`, END_EARLY), the rank process's CPU pinning (`main.cpp`), the ring's RoCE address lookup
-(`ring.cpp`), and the front end's session limits and `/metrics` (`main.rs`, `server.rs`, `gate.rs`).
+(`ring.cpp`), and the front end's session limits and `/metrics` (`main.rs`, `server.rs`, `gate.rs`). In pico
+20261214 also: the batch graph's RMSNorm (`model.cu`), the stream parser and the loop guard (`encoding.rs`,
+`guard.rs`), 1214's tokenisation by control-token spans (`encoding.rs`, `tokenizer/mod.rs`, `session.rs`), image
+prefix reuse (`session.rs`, `serve.cpp`), the service's image encoder (`service.sh`) and the Engram reader's
+io-wq affinity (`store.cpp`).

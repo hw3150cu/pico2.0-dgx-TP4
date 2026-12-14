@@ -5,11 +5,11 @@
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
+use crate::encoding::{api_tool_name, encode_prompt, Delta, EncodeOptions, Encoding, ParsedMessage, StreamParser, ThinkingMode};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
-use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
-use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_SEED};
+use crate::guard::{GuardWindow, LoopGuard, StopMatcher};
+use crate::protocol::{DoneReason, Submit, FLAG_IMAGES, FLAG_KEEP, FLAG_SEED};
 use crate::pyjson::truthy;
 use crate::session::SessionTable;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
@@ -51,6 +51,8 @@ pub struct ServerConfig {
     /// Write each request, its prompt and its ids here, and at its end the output's ids (debugging and
     /// bench traces; holds conversation text).
     pub dump_dir: Option<std::path::PathBuf>,
+    /// Opt-in private raw generation evidence on protocol errors only; never sent to clients.
+    pub protocol_error_dir: Option<std::path::PathBuf>,
     /// How long a request waits while the engine is down (the ring lent, or a restart) before it is
     /// answered 503 with Retry-After.
     pub hold: Duration,
@@ -69,6 +71,10 @@ pub struct ServerConfig {
     /// vision: the most rows the image requests being answered may take together
     /// (--max-image-rows-in-flight); a request that does not fit is answered 429 with Retry-After
     pub max_image_rows_in_flight: usize,
+    /// A stream's tool calls in pieces, as OpenAI streams them: a chunk with the call's id and name
+    /// when its name has parsed, then its arguments as they arrive. Off: each call in one chunk, once
+    /// it is complete (a call that fails to parse is then never seen as one; StreamParser).
+    pub stream_tool_args: bool,
 }
 
 /// The default body limit: 64 MiB, which holds a 1M-token prompt several times over. Image and video
@@ -298,6 +304,9 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
     pub prompt: String,
+    /// The prompt's control-token spans when the encoding tokenises by them (`--encoding 1214`):
+    /// Tokenizer::encode_spans; None: Tokenizer::encode
+    pub spans: Option<Vec<(usize, usize)>>,
     pub mode: ThinkingMode,
     pub tools: bool,
     pub stream: bool,
@@ -588,7 +597,9 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut o = EncodeOptions::new(mode);
     o.reasoning_effort = Some(&budget);
     o.encoding = cfg.encoding;
-    let (prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let (prompt, images) = encode_prompt(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let spans = cfg.encoding.tokenizes_spans().then_some(prompt.spans);
+    let prompt = prompt.text;
     if images.len() > crate::vision::MAX_IMAGES {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
@@ -628,6 +639,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let include_usage = truthy(r.get("stream_options").and_then(|s| s.get("include_usage")));
     Ok(Prepared {
         prompt,
+        spans,
         mode,
         tools: !tools.is_empty(),
         stream,
@@ -681,6 +693,40 @@ impl Usage {
     }
 }
 
+/// Capture token bytes before decoding/stopping/parsing. Call only for an opt-in protocol-error
+/// diagnostic. No prompts, authorization headers or raw bytes are put in ordinary logs or SSE.
+/// Every error gets a new private directory, so process restarts cannot overwrite prior evidence.
+fn capture_protocol_error(
+    base: &std::path::Path, req_id: u64, session_id: u64, ids: &[u32], kept: usize,
+    raw: &[u8], error: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(base)?;
+    let meta = std::fs::symlink_metadata(base)?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+            "protocol error directory must be a private real directory (0700)"));
+    }
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = base.join(format!("{}-{req_id:06}-{stamp}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let mut bytes = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(dir.join("generation.bin"))?;
+    bytes.write_all(raw)?;
+    bytes.sync_all()?;
+    let record = json!({"schema_version": 1, "req_id": req_id, "session_id": session_id,
+        "protocol_error": error, "token_ids": ids, "kept_tokens": kept,
+        "generated_tokens": ids.len(), "raw_file": "generation.bin", "raw_bytes": raw.len(),
+        "raw_utf8": std::str::from_utf8(raw).ok(),
+        "capture_point": "concatenated tokenizer token_bytes of every engine output id, before parser/stop filtering"});
+    let mut index = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(dir.join("record.json"))?;
+    index.write_all(serde_json::to_string_pretty(&record)?.as_bytes())?;
+    index.sync_all()?;
+    Ok(dir)
+}
+
 /// One request in flight on the engine: decodes, stops, guards and parses its token stream.
 struct Gen {
     app: Arc<App>,
@@ -690,6 +736,9 @@ struct Gen {
     session_id: u64,
     prompt_text: String,
     prompt_ids: Vec<u32>,
+    /// Vision: the prompt's image spans (first id, rows, hash; empty for a text request) — what the
+    /// session table matches a reuse on, and what `finish_images` records.
+    image_spans: Vec<(u32, u32, u64)>,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
@@ -699,12 +748,28 @@ struct Gen {
     ids: Vec<u32>,
     /// ids that count as output (up to a stop string, a loop or a stop id)
     kept: usize,
-    gen_bytes: Vec<u8>,
-    gen_ends: Vec<usize>,
+    /// bytes of text the decoder has produced (the stream parser's positions)
+    text_len: usize,
+    /// the output tokens the loop guard sees: all but those of tool-call blocks
+    guarded: GuardWindow,
     stopped: Option<Finish>,
     done: bool,
     t0: Instant,
     first_token: Option<Instant>,
+}
+
+/// The loop guard leaves tool-call blocks out (issue #35): their opening as soon as the parser has
+/// seen it, every token after it until the block closes. `a..b` is the output token `id`'s text in the
+/// decoder's text. The parser's positions are in the same text: the stop matcher (StopMatcher) only
+/// holds a tail back and passes on a prefix of that text, so the parser sees its bytes later, never at
+/// other positions.
+fn guard_token(parser: &StreamParser, guarded: &mut GuardWindow, a: usize, b: usize, id: u32, bytes: &[u8]) {
+    if let Some(s) = parser.tool_call_open() {
+        guarded.cut_after(s);
+    }
+    if !parser.in_tool_span(a, b) {
+        guarded.push(id, bytes, b);
+    }
 }
 
 impl Gen {
@@ -726,32 +791,43 @@ impl Gen {
                             continue;
                         }
                         self.kept = self.ids.len();
-                        let tb = self.app.tok.token_bytes(id);
-                        self.gen_bytes.extend_from_slice(tb);
-                        self.gen_ends.push(self.gen_bytes.len());
                         if self.stop_ids.contains(&id) {
                             // a stop id ends the output; its text is not part of the answer
                             self.flush(out);
                             self.stopped = Some(Finish::Stop);
                             continue;
                         }
+                        let a = self.text_len;
                         let mut text = String::new();
                         self.dec.push(&self.app.tok, id, &mut text);
+                        self.text_len += text.len();
                         let (pass, hit) = self.stopper.push(&text);
                         self.parser.push(&pass, out);
+                        if self.app.cfg.loop_guard.is_some() {
+                            guard_token(&self.parser, &mut self.guarded, a, self.text_len, id, self.app.tok.token_bytes(id));
+                        }
                         if hit {
                             self.stopped = Some(Finish::Stop);
                             self.app.engine.cancel(self.req_id);
                         }
                     }
                     if self.stopped.is_none() {
+                        if let Some(e) = self.parser.protocol_error() {
+                            // the answer is an error whatever follows: stop the engine now
+                            eprintln!("req {}: malformed tool-call protocol after {} tokens ({e}); cancelled", self.req_id, self.kept);
+                            self.stopped = Some(Finish::Stop);
+                            self.app.engine.cancel(self.req_id);
+                        }
+                    }
+                    if self.stopped.is_none() {
                         if let Some(g) = &self.app.cfg.loop_guard {
-                            let out_ids = &self.ids[..self.kept];
-                            let from = out_ids.len().saturating_sub(LINE_WINDOW_TOKENS);
-                            let start = if from == 0 { 0 } else { self.gen_ends[from - 1] };
-                            let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
-                            if let Some(keep) = g.check(out_ids, &tail) {
-                                eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
+                            if let Some(keep) = self.guarded.check(g) {
+                                eprintln!(
+                                    "req {}: repetition loop after {} tokens ({} outside tool calls); keeping {keep}",
+                                    self.req_id,
+                                    self.kept,
+                                    self.guarded.len()
+                                );
                                 self.stopped = Some(Finish::Stop);
                                 self.app.engine.cancel(self.req_id);
                             }
@@ -772,6 +848,18 @@ impl Gen {
                         self.flush(out);
                     }
                     self.parser.finish(out);
+                    if let Some(e) = self.parser.protocol_error() {
+                        if let Some(base) = &self.app.cfg.protocol_error_dir {
+                            let raw: Vec<u8> = self.ids.iter().flat_map(|&id| self.app.tok.token_bytes(id).iter().copied()).collect();
+                            match capture_protocol_error(base, self.req_id, self.session_id, &self.ids, self.kept, &raw, e) {
+                                Ok(path) => eprintln!("req {}: protocol error evidence saved to {}", self.req_id, path.display()),
+                                Err(err) => eprintln!("req {}: protocol error evidence capture FAILED: {err}", self.req_id),
+                            }
+                        }
+                        self.app.sessions.lock().unwrap().abandon(self.session_id);
+                        self.app.engine.release(self.session_id);
+                        return Some(Err(format!("malformed model output protocol: {e}")));
+                    }
                     let finish = if self.parser.tool_calls_seen() > 0 {
                         Finish::ToolCalls
                     } else if let Some(f) = self.stopped {
@@ -787,7 +875,7 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                    self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_text, &self.prompt_ids, &self.image_spans, &self.ids, &self.app.tok);
                     let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
@@ -799,6 +887,15 @@ impl Gen {
                     PREFILL_US_SUM.fetch_add(d.prefill_us, Ordering::Relaxed);
                     PREFILL_COUNT.fetch_add(1, Ordering::Relaxed);
                     if let Some(dir) = &self.app.cfg.dump_dir {
+                        // Debug-only exact pre-parser output for successful parses too: a trial can
+                        // diagnose a content leak even if its parser did not report an error.
+                        let raw: Vec<u8> = self.ids.iter().flat_map(|&id| self.app.tok.token_bytes(id).iter().copied()).collect();
+                        use std::io::Write;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        let bytes = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+                            .open(dir.join(format!("{:06}.out.bin", self.req_id)))
+                            .and_then(|mut f| { f.write_all(&raw)?; f.sync_all() });
+                        if let Err(e) = bytes { eprintln!("dump raw output: {e}"); }
                         // the output's ids: the first `kept` count as output, the rest came after a stop
                         let rec = json!({"req_id": self.req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
                             "usage": usage.json(), "ttft_s": ttft, "total_s": total});
@@ -846,9 +943,15 @@ impl Drop for Gen {
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
-            self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+            self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_text, &self.prompt_ids, &self.image_spans, &self.ids, &self.app.tok);
         }
     }
+}
+
+/// The request's parser. Only a stream has its tool calls in pieces: an answer sent whole has no use
+/// for the start of a call that did not parse.
+fn parser(cfg: &ServerConfig, p: &Prepared) -> StreamParser {
+    StreamParser::with_tools(p.mode, p.tools).stream_args(p.stream && cfg.stream_tool_args)
 }
 
 async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError> {
@@ -862,6 +965,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let (plan, released, prediction) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
+        let spans = p.spans.clone();
         let parts = p.prediction.clone();
         tokio::task::spawn_blocking(move || {
             // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
@@ -877,7 +981,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             }
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
-            let (plan, released) = t.plan(&text, &app2.tok, app2.cfg.tokenize_threads);
+            let (plan, released) = t.plan(&text, spans.as_deref(), &app2.tok, app2.cfg.tokenize_threads);
             (plan, released, pred)
         })
         .await
@@ -935,15 +1039,16 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
         prompt_ids: plan.ids,
+        image_spans: Vec::new(),
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        parser: parser(&app.cfg, p),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
-        gen_bytes: Vec::new(),
-        gen_ends: Vec::new(),
+        text_len: 0,
+        guarded: GuardWindow::default(),
         stopped: None,
         done: false,
         t0: Instant::now(),
@@ -951,9 +1056,12 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     })
 }
 
-/// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded into
-/// their spans, and a session of its own that the engine frees at the end (no KEEP) and the text table
-/// never sees, so text requests' prefix reuse is untouched.
+/// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded
+/// into their spans, and then the same prefix reuse a text request gets. The images are part of the
+/// prompt's identity: a span of the same size with another image spells the same ids, so a session is
+/// reused only when the hashes of the images inside the shared prefix are the same (session.rs,
+/// `plan_images`). A reused prefix is already in the engine's state; the spans it does not cover are
+/// injected as before.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), msg);
     let Some(addr) = app.cfg.vision_addr.clone() else {
@@ -965,8 +1073,11 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
     })?;
     let ids = {
-        let (app2, text) = (app.clone(), p.prompt.clone());
-        tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))
+        let (app2, text, spans) = (app.clone(), p.prompt.clone(), p.spans.clone());
+        tokio::task::spawn_blocking(move || match spans {
+            Some(sp) => app2.tok.encode_spans_parallel(&text, &sp, app2.cfg.tokenize_threads),
+            None => app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads),
+        })
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
     };
@@ -976,54 +1087,78 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     if let Some(held) = &p.rows_held {
         held.shrink_to(n_rows as usize);
     }
-    let ctx = info.max_context as usize;
-    if ids.len() >= ctx {
-        return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", ids.len())));
+    let spans: Vec<(u32, u32, u64)> =
+        starts.iter().zip(&enc.rows).zip(&enc.hashes).map(|((&s, &r), &h)| (s, r, h)).collect();
+    let (plan, released) = {
+        let app2 = app.clone();
+        let (text, control) = (p.prompt.clone(), p.spans.clone());
+        let want = spans.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut t = app2.sessions.lock().unwrap();
+            t.plan_images(&text, control.as_deref(), &app2.tok, &want, &ids)
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+    };
+    for s in released {
+        app.engine.release(s);
     }
-    let max_new = (p.max_tokens as usize).min(ctx - ids.len()) as u32;
+    let ctx = info.max_context as usize;
+    if plan.ids.len() >= ctx {
+        app.sessions.lock().unwrap().abandon(plan.session_id);
+        return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", plan.ids.len())));
+    }
+    let max_new = (p.max_tokens as usize).min(ctx - plan.ids.len()) as u32;
     let mut stop_ids = p.stop_ids.clone();
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
     }
-    let session_id = (1u64 << 63) | u64::from_str_radix(&app.random_hex(15), 16).unwrap_or(1);
     let submit = Submit {
         req_id: 0,
-        session_id,
-        base_session_id: 0,
+        session_id: plan.session_id,
+        base_session_id: plan.base_session_id,
         seed: p.seed.unwrap_or(0),
         temperature: p.temperature,
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
-        flags: crate::protocol::FLAG_IMAGES | if p.seed.is_some() { FLAG_SEED } else { 0 },
+        flags: FLAG_KEEP | FLAG_IMAGES | if p.seed.is_some() { FLAG_SEED } else { 0 },
         n_top_logprobs: 0,
-        prefix_hint: 0,
+        prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
-        prompt: ids.clone(),
+        prompt: plan.ids.clone(),
         images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
         prediction: Vec::new(),
     };
-    let (req_id, rx) = app.engine.submit(submit).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e))?;
+    let (req_id, rx) = match app.engine.submit(submit) {
+        Ok(x) => x,
+        Err(e) => {
+            app.sessions.lock().unwrap().abandon(plan.session_id);
+            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e));
+        }
+    };
     eprintln!(
-        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids; session {session_id} (not kept)",
-        ids.len()
+        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids; plan: {}",
+        plan.ids.len(),
+        plan.describe(p.prompt.len())
     );
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
         req_id,
-        session_id,
+        session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
-        prompt_ids: ids,
+        prompt_ids: plan.ids,
+        image_spans: spans,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        parser: parser(&app.cfg, p),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
-        gen_bytes: Vec::new(),
-        gen_ends: Vec::new(),
+        text_len: 0,
+        guarded: GuardWindow::default(),
         stopped: None,
         done: false,
         t0: Instant::now(),
@@ -1081,23 +1216,20 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     let created = now_secs();
     let model = app.cfg.model_name.clone();
     // non-streaming
-    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+    let mut answer = ParsedMessage::default();
     let mut out = Vec::new();
     let (finish, usage) = loop {
         let end = gen.next(&mut out).await;
-        for d in out.drain(..) {
-            match d {
-                Delta::Reasoning(s) => reasoning.push_str(&s),
-                Delta::Content(s) => content.push_str(&s),
-                Delta::ToolCall(_, name, args) => calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args)),
-            }
-        }
+        out.drain(..).for_each(|d| answer.add(d));
         match end {
             None => continue,
             Some(Ok(x)) => break x,
             Some(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
         }
     };
+    let ParsedMessage { content, reasoning_content: reasoning, tool_calls } = answer;
+    let calls: Vec<Value> =
+        tool_calls.into_iter().map(|(name, args)| tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args)).collect();
     let mut message = json!({"role": "assistant",
         "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { json!(content) }});
     if p.mode == ThinkingMode::Thinking {
@@ -1178,6 +1310,12 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                     Delta::ToolCall(i, name, args) => {
                         json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, args)]})
                     }
+                    // in pieces, as OpenAI streams a call: its id, type and name with empty arguments,
+                    // then chunks that carry its index and the next of its arguments
+                    Delta::ToolCallStart(i, name) => {
+                        json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, String::new())]})
+                    }
+                    Delta::ToolArgs(i, piece) => json!({"tool_calls": [{"index": i, "function": {"arguments": piece}}]}),
                 };
                 if send(chunk(delta, None)).await.is_err() {
                     return; // client gone; dropping gen cancels the request
@@ -1226,6 +1364,7 @@ pub(crate) mod tests {
             loop_guard: None,
             tokenize_threads: 1,
             dump_dir: None,
+            protocol_error_dir: None,
             hold: Duration::from_secs(600),
             vision_addr: None,
             table_sessions: 256,
@@ -1233,7 +1372,197 @@ pub(crate) mod tests {
             max_image_rows: crate::vision::DEFAULT_MAX_IMAGE_ROWS,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_image_rows_in_flight: crate::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT,
+            stream_tool_args: false,
         }
+    }
+
+    /// dsfront on the mock engine (mock.rs) with the test tokenizer and the default loop guard, on a
+    /// loopback port: its address.
+    async fn mock_server(name: &str) -> std::net::SocketAddr {
+        let sock = std::env::temp_dir().join(format!("dsfront-test-{}-{name}.sock", std::process::id()));
+        let tok = Arc::new(crate::tokenizer::test_tokenizer());
+        let mock = crate::mock::MockConfig { socket: sock.clone(), tok: tok.clone(), delay: Duration::ZERO, prefill_tok_per_s: 0.0, max_context: 1 << 20 };
+        tokio::spawn(crate::mock::run(mock));
+        let engine = EngineClient::start(sock);
+        assert!(engine.wait_connected(Duration::from_secs(20)).await.is_some(), "the mock engine did not answer");
+        let app = App::new(ServerConfig { loop_guard: Some(LoopGuard::default()), ..cfg() }, tok, engine);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, router(app)).await.unwrap() });
+        addr
+    }
+
+    /// POST a chat request (not streamed): the status and the body.
+    async fn chat_post(addr: std::net::SocketAddr, body: &Value) -> (u16, Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = body.to_string();
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        s.write_all(body.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        s.read_to_end(&mut reply).await.unwrap();
+        let reply = String::from_utf8(reply).unwrap();
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body:?}")))
+    }
+
+    fn tool_request(user: String, max_tokens: u32) -> Value {
+        json!({"messages": [{"role": "user", "content": user}], "max_tokens": max_tokens, "tools": [{"type": "function", "function": {
+            "name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}}]})
+    }
+
+    /// Upstream issue #35: a tool call whose arguments repeat the same values (a table of zeros, as
+    /// in the issue; a run of one character; a JSON array of zeros) completes as a tool call. Each
+    /// argument alone trips the loop guard when it is guarded, as it was before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loop_guard_leaves_repetitive_tool_arguments_alone() {
+        let addr = mock_server("repeat").await;
+        let table = format!("TABLE = [\n{}]\n", format!("    {}\n", "0, ".repeat(16)).repeat(32));
+        let args = json!({"path": "zeros.py", "content": table, "pad": "x".repeat(200), "data": vec![0; 512]});
+        // what the guard does with these arguments when it sees them, token by token as the server
+        // checks: it stops each of them, the table by its lines, the run by the identical tokens and
+        // the array by its n-grams
+        let tok = crate::tokenizer::test_tokenizer();
+        let g = LoopGuard::default();
+        for (k, v) in args.as_object().unwrap() {
+            let text = crate::encoding::render_tool_calls(&[(json!("write_file"), json!({k: v}))]);
+            let ids = tok.encode(&text);
+            let stops = (1..=ids.len()).any(|n| {
+                let from = n.saturating_sub(crate::guard::LINE_WINDOW_TOKENS);
+                g.check(&ids[..n], &tok.decode(&ids[from..n])).is_some()
+            });
+            assert_eq!(stops, k != "path", "{k}: the guard would stop this argument");
+        }
+        let (status, v) = chat_post(addr, &tool_request(format!("MOCK_TOOL write_file {args}"), 20000)).await;
+        assert_eq!(status, 200, "{v}");
+        let choice = &v["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls", "{v}");
+        let call = &choice["message"]["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "write_file");
+        let got: Value = serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(got, args);
+        assert_eq!(choice["message"]["content"], "Calling the tool.");
+        assert!(v["usage"]["completion_tokens"].as_u64().unwrap() > 3000);
+    }
+
+    /// Review of PR #1, point 5: with stop strings the stop matcher holds bytes back, so the parser sees
+    /// the output later than the decoder produced it, but at the same positions. The loop guard's window
+    /// (guard_token, as Gen::next feeds it) is the same tokens with and without stop strings: the
+    /// prose's, none of the tool-call block's.
+    #[test]
+    fn guard_window_is_the_same_with_stop_strings() {
+        let tok = crate::tokenizer::test_tokenizer();
+        let table = format!("TABLE = [\n{}]\n", format!("    {}\n", "0, ".repeat(16)).repeat(8));
+        let block = crate::encoding::render_tool_calls(&[(json!("write_file"), json!({"path": "zeros.py", "content": table}))]);
+        let (before, after) = ("Calling the tool.", "Done, and more prose after it.");
+        let ids = tok.encode(&format!("{before}{block}{after}"));
+        let run = |stops: &[&str]| {
+            let mut stopper = StopMatcher::new(stops.iter().map(|s| s.to_string()).collect());
+            let mut parser = StreamParser::with_tools(ThinkingMode::Chat, true);
+            let (mut dec, mut guarded, mut out, mut text_len, mut late) = (StreamDecoder::default(), GuardWindow::default(), Vec::new(), 0, 0);
+            for &id in &ids {
+                let a = text_len;
+                let mut t = String::new();
+                dec.push(&tok, id, &mut t);
+                text_len += t.len();
+                let (pass, hit) = stopper.push(&t);
+                assert!(!hit);
+                late += (pass.len() < t.len()) as usize;
+                parser.push(&pass, &mut out);
+                guard_token(&parser, &mut guarded, a, text_len, id, tok.token_bytes(id));
+            }
+            assert_eq!(parser.tool_calls_seen(), 1);
+            (guarded.ids().to_vec(), late)
+        };
+        let (plain, _) = run(&[]);
+        assert_eq!(tok.decode(&plain), format!("{before}\n\n{after}"), "the prose and the newlines before the block");
+        // stop strings that never match, whose prefixes are the block's opening, its arguments, its
+        // close and the prose on either side: the matcher holds bytes back at each
+        let (held, late) = run(&["\n\n<｜DSML｜ calls>\nNEVER", "0, 0, 0, 0, NEVER", "</｜DSML｜ calls>NEVER", "tool.NEVER", "Done, andNEVER"]);
+        assert!(late > 100, "{late} tokens' text held back");
+        assert_eq!(held, plain);
+    }
+
+    /// The issue's control: 512 distinct numbers complete as a tool call (before and after the fix).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loop_guard_and_distinct_tool_arguments() {
+        let addr = mock_server("distinct").await;
+        let numbers: Vec<String> = (0..512).map(|i| (i * 7919 % 100_003).to_string()).collect();
+        let args = json!({"path": "numbers.py", "content": format!("TABLE = [{}]\n", numbers.join(", "))});
+        let (status, v) = chat_post(addr, &tool_request(format!("MOCK_TOOL write_file {args}"), 20000)).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+        let call = &v["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(), args);
+    }
+
+    /// A repetition loop in plain text is still stopped, alone and after a completed tool call; a
+    /// call whose argument never ends runs to max_tokens and is answered as an error, not as content.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loop_guard_still_stops_text_loops() {
+        let addr = mock_server("loop").await;
+        let (status, v) = chat_post(addr, &json!({"messages": [{"role": "user", "content": "MOCK_LOOP"}], "max_tokens": 5000})).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+        let content = v["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(content.starts_with("Let me think about this again. Let me think"), "{content:?}");
+        let n = v["usage"]["completion_tokens"].as_u64().unwrap();
+        assert!(n < 1000, "stopped by the guard after {n} tokens, not by max_tokens");
+
+        let args = json!({"path": "a.txt", "content": "hi"});
+        let (status, v) = chat_post(addr, &tool_request(format!("MOCK_TOOL_THEN_LOOP write_file {args}"), 5000)).await;
+        assert_eq!(status, 200, "{v}");
+        let m = &v["choices"][0]["message"];
+        assert_eq!(serde_json::from_str::<Value>(m["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap(), args);
+        assert!(m["content"].as_str().unwrap().starts_with("Calling the tool.Let me think about this again. Let me think"), "{m}");
+        let n = v["usage"]["completion_tokens"].as_u64().unwrap();
+        assert!(n < 1000, "the loop after the call stopped by the guard after {n} tokens");
+
+        let (status, v) = chat_post(addr, &tool_request("MOCK_TOOL_LOOP write_file content".into(), 3000)).await;
+        assert_eq!(status, 500, "{v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.starts_with("malformed model output protocol: incomplete tool"), "{msg}");
+    }
+
+    #[test]
+    fn protocol_error_capture_is_exact_private_and_non_overwriting() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("dsfront-capture-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let raw = b"prose <\xef\xbd\x9cDSML\xef\xbd\x9c parameter>\xff</think>";
+        let ids = [41, 42, 43];
+        let a = capture_protocol_error(&base, 7, 8, &ids, 2, raw, "invalid tool parameter").unwrap();
+        let b = capture_protocol_error(&base, 7, 8, &ids, 2, raw, "invalid tool parameter").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(a.join("generation.bin")).unwrap(), raw);
+        let record: Value = serde_json::from_slice(&std::fs::read(a.join("record.json")).unwrap()).unwrap();
+        assert_eq!(record["token_ids"], json!(ids));
+        assert_eq!(record["kept_tokens"], 2);
+        assert_eq!(record["raw_bytes"], raw.len());
+        assert!(record["raw_utf8"].is_null()); // Never use lossy UTF-8 as the authoritative bytes.
+        for path in [&base, &a, &b] { assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o700); }
+        for name in ["generation.bin", "record.json"] { assert_eq!(std::fs::metadata(a.join(name)).unwrap().permissions().mode() & 0o777, 0o600); }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn protocol_error_capture_refuses_public_or_symlink_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("dsfront-capture-mode-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(capture_protocol_error(&base, 1, 1, &[], 0, b"secret", "error").is_err());
+        let link = base.with_extension("link");
+        std::os::unix::fs::symlink(&base, &link).unwrap();
+        assert!(capture_protocol_error(&link, 1, 1, &[], 0, b"secret", "error").is_err());
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir(base).unwrap();
     }
 
     #[test]
@@ -1317,7 +1646,7 @@ pub(crate) mod tests {
         assert_eq!(effort_budget(Some(&json!("minimal")), 75).unwrap(), 1);
         assert_eq!(effort_budget(Some(&json!("ultra")), 75).unwrap(), 95);
         // through a request, at the top level and through the aliases, in the prompt the model sees
-        for encoding in [Encoding::V41, Encoding::V41_1017] {
+        for encoding in [Encoding::V41, Encoding::V41_1017, Encoding::V41_1214] {
             let cfg = ServerConfig { encoding, ..cfg() };
             for (v, want) in [(json!("low"), 50), (json!("medium"), 75), (json!("xhigh"), 75), (json!(40), 40), (json!("40"), 40), (json!(0.3), 30)] {
                 for field in ["top", "template", "reasoning"] {
@@ -1346,7 +1675,7 @@ pub(crate) mod tests {
 
     #[test]
     fn thinking_is_off_unless_asked() {
-        for encoding in [Encoding::V41, Encoding::V41_1017] {
+        for encoding in [Encoding::V41, Encoding::V41_1017, Encoding::V41_1214] {
             // the server default: a request with no thinking field is answered in chat mode
             let cfg = ServerConfig { encoding, ..cfg() };
             let p = prepare(&cfg, &request()).unwrap();
@@ -1370,7 +1699,7 @@ pub(crate) mod tests {
 
     #[test]
     fn default_thinking_and_named_efforts() {
-        for encoding in [Encoding::V41, Encoding::V41_1017] {
+        for encoding in [Encoding::V41, Encoding::V41_1017, Encoding::V41_1214] {
             let mut cfg = cfg_thinking();
             cfg.encoding = encoding;
             let p = prepare(&cfg, &request()).unwrap();

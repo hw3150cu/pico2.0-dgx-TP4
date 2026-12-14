@@ -10,6 +10,9 @@
 
 namespace srv {
 
+// The CPU serve's I/O threads (the front-end socket's reader and writer) are pinned to.
+constexpr int kIoCpu = 12;
+
 struct ServeOptions {
   std::string socket;              // the front-end's socket (mode 0600)
   int max_ctx = 65536;             // prompt + output positions per request

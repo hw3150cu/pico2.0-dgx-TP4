@@ -7,12 +7,17 @@ Lineage:
 - blaesus/dsgx10, by Andy Shu (MIT): the engine and front end.
 - Picom-code/pico-dgx-ds4, a fork of it with changes by Patrick Moorhead: the v2.0 tree this is cut from.
 - Community changes carried here, from upstream issues and pull requests: #8 (calvarado2004), #10
-  (SvangenStudios), #12/#20 (100menotu001), #36 (cawilliamson); #40 (ajclark) is an equivalent of fix 1.
-  PATCHES.md lists them.
+  (SvangenStudios), #12/#20 (100menotu001), #36 and #38 (cawilliamson); #40 (ajclark) is an equivalent of
+  fix 1. Ported in pico 20261214: #19 (grisetio, issue #18), #2 (ofan), #15 and #7 (mpfaffenberger), #41
+  (imadcat, a rebase of #9 by thkempka), #37 (cawilliamson); the fix for issue #35 (reported by jcrapsey) is
+  this tree's. PATCHES.md lists them.
 
 Third-party material in this tree, with its licence:
-- `frontend/src/encoding.rs`: a Rust port of DeepSeek's `encoding/encoding.py` for DeepSeek-V4.1-Flash
-  and -1017, a derivative under the MIT licence, Copyright (c) 2023 DeepSeek.
+- `frontend/src/encoding.rs`: a Rust port of DeepSeek's `encoding/encoding.py` for DeepSeek-V4.1-Flash,
+  -1017 and -1214 (its control-token spans and `tokenize_prompt` too, with `Tokenizer::encode_spans` in
+  `frontend/src/tokenizer/mod.rs`), a derivative under the MIT licence, Copyright (c) 2023 DeepSeek.
+  `frontend/tools/gen_tokenize_cases.py` imports the checkpoint's own `encoding.py` at run time; none of
+  it is copied.
 - `engine/engram/py/make_hashmap_stdlib.py`: a port to Python's standard library of DeepSeek's
   `inference/engram.py` token map, primes and hash multipliers (MIT, as above) and of numpy's
   `SeedSequence`, `PCG64` and `Generator.integers` (BSD-3-Clause, Copyright (c) NumPy Developers;

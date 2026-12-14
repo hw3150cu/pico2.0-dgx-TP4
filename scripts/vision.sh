@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Optional image input: extract the checkpoint's vision tower and serve it with tools/vision (run on the box that
 # hosts the encoder; rank 0 or any box on the fabric). Then serve with VISION_ADDR=<host>:<port> scripts/start.sh serve.
+# (VISION=1 scripts/start.sh serve runs the encoder as a part of the service instead; README "Images".)
 #
 #   CKPT=/path/to/DeepSeek-V4.1-Flash-1214 IMAGE=<image with torch, PIL, safetensors> scripts/vision.sh
 #
