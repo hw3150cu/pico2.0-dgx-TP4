@@ -27,7 +27,9 @@ fn usage() -> ! {
       --temperature T --top-p P sampling defaults: 1.0 and 0.95
       --no-loop-guard           do not stop repetition loops
       --dump-dir DIR            write each request, prompt and ids to DIR, and at its end the output's
-                                ids (N.out.json; debugging and bench traces)
+                                ids and exact pre-parser bytes (N.out.json/.bin; also DSFRONT_DUMP_DIR)
+      --protocol-error-dir DIR  opt-in private raw bytes and token ids on parser errors only;
+                                also DSFRONT_PROTOCOL_ERROR_DIR (off by default, may contain sensitive text)
       --hold-s N                while the engine is down (the ring lent, or a restart), a request
                                 waits this long (600), then is answered 503 with Retry-After: 60
       --admin-socket PATH       commands from service.sh (mode 600): status, hold IDLE_S, release
@@ -139,7 +141,10 @@ fn serve(args: &[String]) {
         default_top_p: parse_opt(args, "--top-p", 0.95f32),
         loop_guard: if args.iter().any(|a| a == "--no-loop-guard") { None } else { Some(Default::default()) },
         tokenize_threads: parse_opt(args, "--tokenize-threads", 8usize).max(1),
-        dump_dir: opt(args, "--dump-dir").map(Into::into),
+        dump_dir: opt(args, "--dump-dir").map(Into::into)
+            .or_else(|| std::env::var_os("DSFRONT_DUMP_DIR").map(Into::into)),
+        protocol_error_dir: opt(args, "--protocol-error-dir").map(Into::into)
+            .or_else(|| std::env::var_os("DSFRONT_PROTOCOL_ERROR_DIR").map(Into::into)),
         hold: std::time::Duration::from_secs(parse_opt(args, "--hold-s", 600u64)),
         vision_addr: opt(args, "--vision-addr"),
         table_sessions: parse_opt(args, "--table-sessions", 256usize).max(1),
@@ -410,7 +415,7 @@ fn enccheck(args: &[String]) {
         std::process::exit(1)
     });
     let enc = encoding_opt(args);
-    let (mut n_enc, mut n_parse, mut n_stream, mut bad) = (0usize, 0usize, 0usize, 0usize);
+    let (mut n_enc, mut n_parse, mut n_stream, mut n_refused, mut bad) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut rng = 0x9E3779B97F4A7C15u64;
     let mut report = |name: &str, what: String| {
         bad += 1;
@@ -501,6 +506,13 @@ fn enccheck(args: &[String]) {
                 }
                 p.finish(&mut out);
                 if let Ok(m) = got {
+                    // The stream parser fails closed where encoding.py takes a tool name holding a
+                    // reserved marker (`<｜`, `</think>` ...): a model-output error, counted apart.
+                    let reserved = |n: &str| ["<｜", "<|", "</｜", "</|", "<think>", "</think>"].iter().any(|m| n.contains(m));
+                    if p.protocol_error() == Some("reserved token in tool name") && m.tool_calls.iter().any(|(n, _)| reserved(n)) {
+                        n_refused += 1;
+                        continue;
+                    }
                     n_stream += 1;
                     let (mut r, mut ct, mut calls) = (String::new(), String::new(), Vec::new());
                     for d in out {
@@ -519,7 +531,7 @@ fn enccheck(args: &[String]) {
         }
     }
     println!(
-        "{n_enc} encode cases, {n_parse} parse cases ({n_stream} also streamed): {bad} mismatches in {:.2} s",
+        "{n_enc} encode cases, {n_parse} parse cases ({n_stream} also streamed, {n_refused} refused by the stream parser: a reserved marker in a tool name): {bad} mismatches in {:.2} s",
         t0.elapsed().as_secs_f64()
     );
     if bad > 0 {
