@@ -1,0 +1,13 @@
+# build output
+engine/build/
+frontend/target/
+
+# your own fleet files hold hostnames and addresses: keep them out of git
+fleet/*.conf
+!fleet/homelab.conf
+!fleet/*.example.conf
+
+# local backups
+*.orig
+*.orig-*
+*.bak
