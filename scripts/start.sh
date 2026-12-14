@@ -24,6 +24,10 @@
 #                DSGB10_CF_ALPHA=1.0): fitted on 1017, no gain on 1214 at one stream; outputs the same [0: off]
 #   IOWQ_AFF=1   the Engram reader's io-wq workers off the engine's pinned CPUs (DSGB10_IOWQ_AFF=1): for
 #                Engram files on ZFS, whose reads never issue inline; no effect on ext4      [0]
+#   ENGRAM_PREFAULT=1  the Engram row cache (4 GiB a rank) committed at start (--engram-prefault, upstream
+#                PR #55): available memory stays flat while serving instead of falling by up to 4 GiB as
+#                the cache fills. On GB10 the committed cache also leaves the device memory the session
+#                store is sized from: on a four-Spark fleet the store went from 12.00 to 9.22 GiB a rank  [0]
 #   EXTRA_ENGINE_ARGS  more engine flags, e.g. "--setenv DSGB10_FOO=1"
 #   EXTRA_FRONT_ARGS   more dsfront flags, e.g. "--stream-tool-args"
 #
@@ -87,6 +91,7 @@ serve_env() {
   # GATE=1: DSGB10_CF_MLP is an absolute path that must be the same on every box (scripts/provision.sh puts it there)
   [ "${GATE:-0}" = 1 ] && DSGB10_ENGINE_ARGS+=" --setenv DSGB10_CF_MLP=$HOME/dsgb10/cfmlp_cml.bin --setenv DSGB10_CF_ALPHA=1.0"
   [ "${IOWQ_AFF:-0}" = 1 ] && DSGB10_ENGINE_ARGS+=" --setenv DSGB10_IOWQ_AFF=1"
+  [ "${ENGRAM_PREFAULT:-0}" = 1 ] && DSGB10_ENGINE_ARGS+=" --engram-prefault"
   DSGB10_ENGINE_ARGS+=" ${EXTRA_ENGINE_ARGS:-}"
 }
 
