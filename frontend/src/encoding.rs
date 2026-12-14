@@ -1150,6 +1150,13 @@ pub struct StreamParser {
     tools: bool,
     error: Option<&'static str>,
     pub saw_eos: bool,
+    /// Bytes of the pushed text taken out of `buf` so far: the position in the pushed text up to
+    /// which every byte's place (text, or inside a tool-call block) is decided.
+    consumed: usize,
+    /// Where the open tool-call block starts, and the closed blocks: positions in the pushed text
+    /// (the loop guard leaves their tokens out, server.rs).
+    tool_open: Option<usize>,
+    tool_spans: Vec<(usize, usize)>,
 }
 
 /// Remove reserved model-only tokens, not arbitrary XML/code, from a complete parameter. This tree:
@@ -1229,10 +1236,21 @@ impl StreamParser {
     pub fn new(mode: ThinkingMode) -> Self { Self::with_tools(mode, true) }
     pub fn with_tools(mode: ThinkingMode, tools: bool) -> Self {
         Self { phase: if mode == ThinkingMode::Thinking { Phase::Reasoning } else { Phase::Content },
-            buf: String::new(), calls: 0, name: String::new(), args: Vec::new(), tools, error: None, saw_eos: false }
+            buf: String::new(), calls: 0, name: String::new(), args: Vec::new(), tools, error: None, saw_eos: false,
+            consumed: 0, tool_open: None, tool_spans: Vec::new() }
     }
     pub fn tool_calls_seen(&self) -> usize { self.calls }
     pub fn protocol_error(&self) -> Option<&'static str> { self.error }
+    /// Whether a tool-call block is open: its start in the pushed text (bytes).
+    pub fn tool_call_open(&self) -> Option<usize> { self.tool_open }
+    /// Whether the pushed text's bytes `a..b` touch a tool-call block, open or closed (an empty
+    /// range: whether `a` is inside one).
+    pub fn in_tool_span(&self, a: usize, b: usize) -> bool {
+        let hit = |s: usize, e: usize| if a == b { s <= a && a < e } else { a < e && s < b };
+        self.tool_open.is_some_and(|s| hit(s, usize::MAX)) || self.tool_spans.iter().rev().any(|&(s, e)| hit(s, e))
+    }
+    fn open_block(&mut self) { if self.tool_open.is_none() { self.tool_open = Some(self.consumed) } }
+    fn close_block(&mut self) { if let Some(s) = self.tool_open.take() { self.tool_spans.push((s, self.consumed)) } }
     pub fn push(&mut self, text: &str, out: &mut Vec<Delta>) {
         if matches!(self.phase, Phase::Done | Phase::Failed) { return }
         self.buf.push_str(text); self.advance(out, false);
@@ -1243,7 +1261,7 @@ impl StreamParser {
         self.buf.clear(); self.phase = Phase::Done;
     }
     fn fail(&mut self, message: &'static str) { self.error = Some(message); self.buf.clear(); self.phase = Phase::Failed; }
-    fn consume(&mut self, n: usize) { self.buf.drain(..n); }
+    fn consume(&mut self, n: usize) { self.buf.drain(..n); self.consumed += n; }
     fn text(&self, s: String, out: &mut Vec<Delta>) {
         if !s.is_empty() { out.push(if self.phase == Phase::Reasoning { Delta::Reasoning(s) } else { Delta::Content(s) }); }
     }
@@ -1301,11 +1319,11 @@ impl StreamParser {
                         let tag = self.buf[DSML_OPEN.len()..e].trim().to_string();
                         if tag == "calls" || tag == "tool_calls" {
                             if !self.tools { self.fail("tool protocol without declared tools"); return }
-                            self.consume(e+1); self.phase = Phase::Calls; continue
+                            self.open_block(); self.consume(e+1); self.phase = Phase::Calls; continue
                         }
                         if let Some((0,end))=opening(&self.buf,"invoke") {
                             if !self.tools { self.fail("tool protocol without declared tools");return }
-                            self.consume(end);self.phase=Phase::Name;continue
+                            self.open_block(); self.consume(end);self.phase=Phase::Name;continue
                         }
                         self.fail("unrecognized tool protocol tag"); return
                     }
@@ -1317,7 +1335,7 @@ impl StreamParser {
                     if self.buf.is_empty() { return }
                     if self.buf.starts_with(EOS) { self.saw_eos=true; self.buf.clear(); self.phase=Phase::Done; return }
                     if let Some((0, end)) = closing(&self.buf, "calls").or_else(|| closing(&self.buf, "tool_calls")) {
-                        self.consume(end); self.phase=Phase::Content; continue
+                        self.consume(end); self.close_block(); self.phase=Phase::Content; continue
                     }
                     if self.buf.starts_with(DSML_CLOSE) && !self.buf.contains('>') {
                         if at_end { self.fail("incomplete closing tool tag") } return
@@ -1568,6 +1586,33 @@ mod tests {
         }
         let text=format!("a<|place_holder_mm_span|>b <| c{EOS}");
         for w in 1..=text.chars().count() { let (_,c,_,e)=wire_run(&text,w,false);assert_eq!(c,"ab <| c");assert!(e.is_none()); }
+    }
+
+    /// The tool-call blocks' places in the pushed text (for the loop guard), wherever the chunks cut.
+    #[test]
+    fn tool_spans_cover_the_blocks() {
+        let text = format!("Prose{WIRE_CALL}After{WIRE_CALL}{EOS}");
+        let (b1, e1) = (5, 5 + WIRE_CALL.len());
+        let (b2, e2) = (e1 + 5, e1 + 5 + WIRE_CALL.len());
+        for w in 1..=text.chars().count() {
+            let mut p = StreamParser::with_tools(ThinkingMode::Chat, true);
+            let mut ds = Vec::new();
+            let mut at = 0;
+            for chunk in text.chars().collect::<Vec<_>>().chunks(w) {
+                let c: String = chunk.iter().collect();
+                p.push(&c, &mut ds);
+                at += c.len();
+                // once the parser has the whole opening, the block is open from its first byte
+                if at >= b2 + "<｜DSML｜ calls>".len() && at < e2 {
+                    assert_eq!(p.tool_call_open(), Some(b2), "width {w}");
+                } else if at >= e1 && at < b2 {
+                    assert_eq!(p.tool_call_open(), None, "width {w}");
+                }
+            }
+            assert_eq!(p.tool_spans, vec![(b1, e1), (b2, e2)], "width {w}");
+            assert!(p.in_tool_span(b1, b1 + 1) && p.in_tool_span(e1 - 1, e1) && p.in_tool_span(b2 + 3, b2 + 3) && p.in_tool_span(e2 - 1, e2 + 3));
+            assert!(!p.in_tool_span(0, b1) && !p.in_tool_span(e1, b2) && !p.in_tool_span(e1, e1));
+        }
     }
 
     #[test]

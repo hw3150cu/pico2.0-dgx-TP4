@@ -8,7 +8,7 @@
 use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
-use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
+use crate::guard::{GuardWindow, LoopGuard, StopMatcher};
 use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_SEED};
 use crate::pyjson::truthy;
 use crate::session::SessionTable;
@@ -735,8 +735,10 @@ struct Gen {
     ids: Vec<u32>,
     /// ids that count as output (up to a stop string, a loop or a stop id)
     kept: usize,
-    gen_bytes: Vec<u8>,
-    gen_ends: Vec<usize>,
+    /// bytes of text the decoder has produced (the stream parser's positions)
+    text_len: usize,
+    /// the output tokens the loop guard sees: all but those of tool-call blocks
+    guarded: GuardWindow,
     stopped: Option<Finish>,
     done: bool,
     t0: Instant,
@@ -762,32 +764,50 @@ impl Gen {
                             continue;
                         }
                         self.kept = self.ids.len();
-                        let tb = self.app.tok.token_bytes(id);
-                        self.gen_bytes.extend_from_slice(tb);
-                        self.gen_ends.push(self.gen_bytes.len());
                         if self.stop_ids.contains(&id) {
                             // a stop id ends the output; its text is not part of the answer
                             self.flush(out);
                             self.stopped = Some(Finish::Stop);
                             continue;
                         }
+                        let a = self.text_len;
                         let mut text = String::new();
                         self.dec.push(&self.app.tok, id, &mut text);
+                        self.text_len += text.len();
                         let (pass, hit) = self.stopper.push(&text);
                         self.parser.push(&pass, out);
+                        if self.app.cfg.loop_guard.is_some() {
+                            // the loop guard leaves tool-call blocks out (issue #35): their opening as
+                            // soon as the parser has seen it, every token after it until the block closes
+                            if let Some(s) = self.parser.tool_call_open() {
+                                self.guarded.cut_after(s);
+                            }
+                            if !self.parser.in_tool_span(a, self.text_len) {
+                                self.guarded.push(id, self.app.tok.token_bytes(id), self.text_len);
+                            }
+                        }
                         if hit {
                             self.stopped = Some(Finish::Stop);
                             self.app.engine.cancel(self.req_id);
                         }
                     }
                     if self.stopped.is_none() {
+                        if let Some(e) = self.parser.protocol_error() {
+                            // the answer is an error whatever follows: stop the engine now
+                            eprintln!("req {}: malformed tool-call protocol after {} tokens ({e}); cancelled", self.req_id, self.kept);
+                            self.stopped = Some(Finish::Stop);
+                            self.app.engine.cancel(self.req_id);
+                        }
+                    }
+                    if self.stopped.is_none() {
                         if let Some(g) = &self.app.cfg.loop_guard {
-                            let out_ids = &self.ids[..self.kept];
-                            let from = out_ids.len().saturating_sub(LINE_WINDOW_TOKENS);
-                            let start = if from == 0 { 0 } else { self.gen_ends[from - 1] };
-                            let tail = String::from_utf8_lossy(&self.gen_bytes[start..]);
-                            if let Some(keep) = g.check(out_ids, &tail) {
-                                eprintln!("req {}: repetition loop after {} tokens; keeping {keep}", self.req_id, out_ids.len());
+                            if let Some(keep) = self.guarded.check(g) {
+                                eprintln!(
+                                    "req {}: repetition loop after {} tokens ({} outside tool calls); keeping {keep}",
+                                    self.req_id,
+                                    self.kept,
+                                    self.guarded.len()
+                                );
                                 self.stopped = Some(Finish::Stop);
                                 self.app.engine.cancel(self.req_id);
                             }
@@ -999,8 +1019,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
-        gen_bytes: Vec::new(),
-        gen_ends: Vec::new(),
+        text_len: 0,
+        guarded: GuardWindow::default(),
         stopped: None,
         done: false,
         t0: Instant::now(),
@@ -1079,8 +1099,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
-        gen_bytes: Vec::new(),
-        gen_ends: Vec::new(),
+        text_len: 0,
+        guarded: GuardWindow::default(),
         stopped: None,
         done: false,
         t0: Instant::now(),
@@ -1292,6 +1312,121 @@ pub(crate) mod tests {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_image_rows_in_flight: crate::vision::DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT,
         }
+    }
+
+    /// dsfront on the mock engine (mock.rs) with the test tokenizer and the default loop guard, on a
+    /// loopback port: its address.
+    async fn mock_server(name: &str) -> std::net::SocketAddr {
+        let sock = std::env::temp_dir().join(format!("dsfront-test-{}-{name}.sock", std::process::id()));
+        let tok = Arc::new(crate::tokenizer::test_tokenizer());
+        let mock = crate::mock::MockConfig { socket: sock.clone(), tok: tok.clone(), delay: Duration::ZERO, prefill_tok_per_s: 0.0, max_context: 1 << 20 };
+        tokio::spawn(crate::mock::run(mock));
+        let engine = EngineClient::start(sock);
+        assert!(engine.wait_connected(Duration::from_secs(20)).await.is_some(), "the mock engine did not answer");
+        let app = App::new(ServerConfig { loop_guard: Some(LoopGuard::default()), ..cfg() }, tok, engine);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, router(app)).await.unwrap() });
+        addr
+    }
+
+    /// POST a chat request (not streamed): the status and the body.
+    async fn chat_post(addr: std::net::SocketAddr, body: &Value) -> (u16, Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = body.to_string();
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        s.write_all(body.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        s.read_to_end(&mut reply).await.unwrap();
+        let reply = String::from_utf8(reply).unwrap();
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body:?}")))
+    }
+
+    fn tool_request(user: String, max_tokens: u32) -> Value {
+        json!({"messages": [{"role": "user", "content": user}], "max_tokens": max_tokens, "tools": [{"type": "function", "function": {
+            "name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}}]})
+    }
+
+    /// Upstream issue #35: a tool call whose arguments repeat the same values (a table of zeros, as
+    /// in the issue; a run of one character; a JSON array of zeros) completes as a tool call. Each
+    /// argument alone trips the loop guard when it is guarded, as it was before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loop_guard_leaves_repetitive_tool_arguments_alone() {
+        let addr = mock_server("repeat").await;
+        let table = format!("TABLE = [\n{}]\n", format!("    {}\n", "0, ".repeat(16)).repeat(32));
+        let args = json!({"path": "zeros.py", "content": table, "pad": "x".repeat(200), "data": vec![0; 512]});
+        // what the guard does with these arguments when it sees them, token by token as the server
+        // checks: it stops each of them, the table by its lines, the run by the identical tokens and
+        // the array by its n-grams
+        let tok = crate::tokenizer::test_tokenizer();
+        let g = LoopGuard::default();
+        for (k, v) in args.as_object().unwrap() {
+            let text = crate::encoding::render_tool_calls(&[(json!("write_file"), json!({k: v}))]);
+            let ids = tok.encode(&text);
+            let stops = (1..=ids.len()).any(|n| {
+                let from = n.saturating_sub(crate::guard::LINE_WINDOW_TOKENS);
+                g.check(&ids[..n], &tok.decode(&ids[from..n])).is_some()
+            });
+            assert_eq!(stops, k != "path", "{k}: the guard would stop this argument");
+        }
+        let (status, v) = chat_post(addr, &tool_request(format!("MOCK_TOOL write_file {args}"), 20000)).await;
+        assert_eq!(status, 200, "{v}");
+        let choice = &v["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls", "{v}");
+        let call = &choice["message"]["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "write_file");
+        let got: Value = serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(got, args);
+        assert_eq!(choice["message"]["content"], "Calling the tool.");
+        assert!(v["usage"]["completion_tokens"].as_u64().unwrap() > 3000);
+    }
+
+    /// The issue's control: 512 distinct numbers complete as a tool call (before and after the fix).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loop_guard_and_distinct_tool_arguments() {
+        let addr = mock_server("distinct").await;
+        let numbers: Vec<String> = (0..512).map(|i| (i * 7919 % 100_003).to_string()).collect();
+        let args = json!({"path": "numbers.py", "content": format!("TABLE = [{}]\n", numbers.join(", "))});
+        let (status, v) = chat_post(addr, &tool_request(format!("MOCK_TOOL write_file {args}"), 20000)).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+        let call = &v["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(), args);
+    }
+
+    /// A repetition loop in plain text is still stopped, alone and after a completed tool call; a
+    /// call whose argument never ends runs to max_tokens and is answered as an error, not as content.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loop_guard_still_stops_text_loops() {
+        let addr = mock_server("loop").await;
+        let (status, v) = chat_post(addr, &json!({"messages": [{"role": "user", "content": "MOCK_LOOP"}], "max_tokens": 5000})).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+        let content = v["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(content.starts_with("Let me think about this again. Let me think"), "{content:?}");
+        let n = v["usage"]["completion_tokens"].as_u64().unwrap();
+        assert!(n < 1000, "stopped by the guard after {n} tokens, not by max_tokens");
+
+        let args = json!({"path": "a.txt", "content": "hi"});
+        let (status, v) = chat_post(addr, &tool_request(format!("MOCK_TOOL_THEN_LOOP write_file {args}"), 5000)).await;
+        assert_eq!(status, 200, "{v}");
+        let m = &v["choices"][0]["message"];
+        assert_eq!(serde_json::from_str::<Value>(m["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap(), args);
+        assert!(m["content"].as_str().unwrap().starts_with("Calling the tool.Let me think about this again. Let me think"), "{m}");
+        let n = v["usage"]["completion_tokens"].as_u64().unwrap();
+        assert!(n < 1000, "the loop after the call stopped by the guard after {n} tokens");
+
+        let (status, v) = chat_post(addr, &tool_request("MOCK_TOOL_LOOP write_file content".into(), 3000)).await;
+        assert_eq!(status, 500, "{v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.starts_with("malformed model output protocol: incomplete tool"), "{msg}");
     }
 
     #[test]

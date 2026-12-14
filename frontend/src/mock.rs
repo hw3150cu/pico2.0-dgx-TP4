@@ -3,6 +3,8 @@
 //!
 //! Script, from the decoded prompt: reasoning if the prompt ends in `<think>`; then, for the last
 //! user turn, `MOCK_TOOL <name> <json args>` → that tool call (if tools are in the prompt),
+//! `MOCK_TOOL_THEN_LOOP <name> <json args>` → that tool call, then a repeating sentence,
+//! `MOCK_TOOL_LOOP <name> <param>` → a call whose string parameter never ends (`0, ` repeated),
 //! `MOCK_LOOP` → a repeating sentence, `MOCK_LONG <n>` → n numbered filler words, a tool result → a reply
 //! quoting it, anything else → a reply quoting the user.
 
@@ -246,6 +248,23 @@ fn script(prompt: &str) -> Script {
     let mut endless = false;
     if let Some(r) = tool_result {
         text.push_str(&format!("The tool returned: {}", snippet(r, 200)));
+    } else if let (Some(p), true) = (last_user.find("MOCK_TOOL_LOOP "), has_tools) {
+        // a call that never closes: its opening once, then its parameter's value forever
+        let mut words = last_user[p + "MOCK_TOOL_LOOP ".len()..].split_whitespace();
+        let (name, param) = (words.next().unwrap_or("f"), words.next().unwrap_or("x"));
+        let call = render_tool_calls(&[(Value::String(name.to_string()), serde_json::json!({param: "@"}))]);
+        prefix.push_str("Calling the tool.");
+        prefix.push_str(&call[..call.find('@').unwrap()]);
+        text.push_str("0, ");
+        endless = true;
+    } else if let (Some(p), true) = (last_user.find("MOCK_TOOL_THEN_LOOP "), has_tools) {
+        let rest = &last_user[p + "MOCK_TOOL_THEN_LOOP ".len()..];
+        let (name, args) = rest.split_once(' ').unwrap_or((rest.trim(), "{}"));
+        let args: Value = crate::pyjson::loads(args.trim()).unwrap_or(Value::Object(Default::default()));
+        prefix.push_str("Calling the tool.");
+        prefix.push_str(&render_tool_calls(&[(Value::String(name.trim().to_string()), args)]));
+        text.push_str("Let me think about this again. ");
+        endless = true;
     } else if let (Some(p), true) = (last_user.find("MOCK_TOOL "), has_tools) {
         let rest = &last_user[p + "MOCK_TOOL ".len()..];
         let (name, args) = rest.split_once(' ').unwrap_or((rest.trim(), "{}"));

@@ -584,3 +584,28 @@ impl StreamDecoder {
         }
     }
 }
+
+/// A small tokenizer for tests that need one without a checkpoint: every byte its own token (ids
+/// 3..=258, no merges), the three special tokens at 0..=2 as in DeepSeek's (EOS is 1, as the mock
+/// engine says), and the chat template's markers as non-special added tokens from 300 on.
+#[cfg(test)]
+pub(crate) fn test_tokenizer() -> Tokenizer {
+    let b2u = bytes_to_unicode();
+    let vocab: serde_json::Map<String, serde_json::Value> =
+        (0..256usize).map(|b| (b2u[b].to_string(), serde_json::json!(b + 3))).collect();
+    let mut added = vec![
+        serde_json::json!({"id": 0, "content": "<｜begin▁of▁sentence｜>", "special": true, "normalized": false}),
+        serde_json::json!({"id": 1, "content": "<｜end▁of▁sentence｜>", "special": true, "normalized": false}),
+        serde_json::json!({"id": 2, "content": "<｜▁pad▁｜>", "special": true, "normalized": false}),
+    ];
+    let markers = [
+        "<｜System｜>", "<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜", "<｜latest_reminder｜>",
+        "<｜action｜>", "<｜query｜>", "<｜authority｜>", "<｜domain｜>", "<｜title｜>", "<｜read_url｜>",
+    ];
+    for (i, m) in markers.iter().enumerate() {
+        added.push(serde_json::json!({"id": 300 + i, "content": m, "special": false, "normalized": true}));
+    }
+    added.push(serde_json::json!({"id": 400, "content": "<｜deepseek_image｜>", "special": false, "normalized": false}));
+    let j = serde_json::json!({"added_tokens": added, "model": {"type": "BPE", "vocab": vocab, "merges": []}});
+    Tokenizer::from_json(&j.to_string()).expect("test tokenizer")
+}
