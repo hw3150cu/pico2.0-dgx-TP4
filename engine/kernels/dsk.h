@@ -336,9 +336,10 @@ struct PrefillTuning {
 void prefill_tuning(const PrefillTuning& t);
 // EXPERIMENT (pico-moe): where moe_prefill's workspace keeps the up kernel's output, h (fp8 [P][576], scales [P][18])
 void moe_prefill_h(void* ws, int M, int E, uint8_t** hq, uint8_t** hs);
-// DSGB10_PF_TUNE=hc[=ROWS],gate[=M],sh[=M],small[=M],down[=M] (unset or empty: today's kernels). hc: the split mHC boundary
+// DSGB10_PF_TUNE=hc[=ROWS],gate[=M],sh[=M],small[=M],down[=M],dring=3|9 (unset or empty: today's kernels). hc: the split mHC boundary
 // (hc_boundary_split) for chunks of up to ROWS rows a rank (default 344); gate / sh / small (= both): the small tiles
-// for calls of up to M rows (default 256); down: dgrp 10 + tord 1 from M rows (default 4096).
+// for calls of up to M rows (default 256); down: dgrp 10 + tord 1 from M rows (default 4096); dring: k_moe_down_g's weight
+// steps in flight (3, the default, or 9; the same arithmetic).
 // DSGB10_PF_TUNE=@FILE (tests): the same text read from FILE, re-read by prefill_tune_poll() when the file changes.
 void prefill_tune_env(int rank);
 void prefill_tune_poll();

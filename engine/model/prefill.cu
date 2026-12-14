@@ -433,6 +433,21 @@ static void rs_join(Prefill& p, cudaStream_t st) {
 // ---- attention ---------------------------------------------------------------------------------------
 
 // On entry y / yq / ys hold this rank's rows' normed input and a_pre / a_post / a_comb their mixes.
+// DSGB10_PF_RSB=CB[,RB[,AB]] (unset: kCombRsBlocks, kRsBlocks, kRsBlocks): the blocks of the MoE's combine-reduce-
+// scatter, of the column groups' reduce-scatter (chunks whose combine the down kernel fuses), and of wo_a's all-to-all
+static const int* pf_rsb() {
+  static int b[4] = {0, kCombRsBlocks, kRsBlocks, kRsBlocks};
+  if (!b[0]) {
+    if (const char* e = std::getenv("DSGB10_PF_RSB")) {
+      std::sscanf(e, "%d,%d,%d", &b[1], &b[2], &b[3]);
+      for (int i = 1; i < 4; ++i) b[i] = b[i] < 1 ? 1 : b[i] > 48 ? 48 : b[i];
+      std::fprintf(stderr, "pf: combine-rs blocks %d, reduce-scatter blocks %d, all-to-all blocks %d\n", b[1], b[2], b[3]);
+    }
+    b[0] = 1;
+  }
+  return b;
+}
+
 void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo) {
   NVTX_RANGE("attn L%02d", L);
   Prefill& p = *pf;
@@ -495,7 +510,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
   cs_after(p, st, 0);
   const comm::A2aSeg oa[2] = {{p.oq, kOPart, p.oqa, kOPart, kOPart},
                               {p.os, kOPart / 32, p.osa, kOPart / 32, kOPart / 32}};
-  comm::alltoall_rows(ch, oa, 2, Q, p.cs, kRsBlocks);
+  comm::alltoall_rows(ch, oa, 2, Q, p.cs, pf_rsb()[3]);
   auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {
     const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
                           p.part + (size_t)k * Q * kDim, kDim};
@@ -514,19 +529,6 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
 // ---- FFN ---------------------------------------------------------------------------------------------
 
 // On entry y / yq / ys hold this rank's rows' normed input and f_post / f_comb their mixes.
-// DSGB10_PF_RSB=CB[,RB[,AB]] (unset: kCombRsBlocks, kRsBlocks, kRsBlocks)
-static const int* pf_rsb() {
-  static int b[4] = {0, kCombRsBlocks, kRsBlocks, kRsBlocks};
-  if (!b[0]) {
-    if (const char* e = std::getenv("DSGB10_PF_RSB")) {
-      std::sscanf(e, "%d,%d,%d", &b[1], &b[2], &b[3]);
-      for (int i = 1; i < 4; ++i) b[i] = b[i] < 1 ? 1 : b[i] > 48 ? 48 : b[i];
-      std::fprintf(stderr, "pf: combine-rs blocks %d, reduce-scatter blocks %d, all-to-all blocks %d\n", b[1], b[2], b[3]);
-    }
-    b[0] = 1;
-  }
-  return b;
-}
 
 void Model::Impl::ffn_p(int L, int M) {
   NVTX_RANGE("ffn L%02d", L);

@@ -2536,7 +2536,7 @@ int g_pf_rank = -1;
 void pf_apply(const std::string& text) {
   if (text == g_pf_text) return;
   g_pf_text = text;
-  int hc = 0, gate = 0, sh = 0, down = 0;
+  int hc = 0, gate = 0, sh = 0, down = 0, dring = 3;
   size_t i = 0;
   while (i < text.size()) {
     size_t j = text.find(',', i);
@@ -2553,12 +2553,14 @@ void pf_apply(const std::string& text) {
     else if (name == "sh") sh = v >= 0 ? v : 256;
     else if (name == "small") gate = sh = v >= 0 ? v : 256;
     else if (name == "down") down = v >= 0 ? v : 4096;
-    else die("DSGB10_PF_TUNE: unknown item '%s' (hc, gate, sh, small, down)", tok.c_str());
+    else if (name == "dring") dring = v;  // k_moe_down_g's weight steps in flight: 3 (default) or 9, the same arithmetic
+    else die("DSGB10_PF_TUNE: unknown item '%s' (hc, gate, sh, small, down, dring)", tok.c_str());
   }
   if (hc > 512) die("DSGB10_PF_TUNE: hc=%d (at most 512 rows a rank)", hc);
-  g_tune.gate_m = gate, g_tune.sh_m = sh, g_tune.down_m = down;
+  if (dring != 3 && dring != 9) die("DSGB10_PF_TUNE: dring=%d (3 or 9)", dring);
+  g_tune.gate_m = gate, g_tune.sh_m = sh, g_tune.down_m = down, g_tune.dring = dring;
   hc_boundary_split(hc, 0);
-  std::fprintf(stderr, "pf: rank %d: prefill tuning hc %d gate %d sh %d down %d\n", g_pf_rank, hc, gate, sh, down);
+  std::fprintf(stderr, "pf: rank %d: prefill tuning hc %d gate %d sh %d down %d dring %d\n", g_pf_rank, hc, gate, sh, down, dring);
 }
 }  // namespace
 
