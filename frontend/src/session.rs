@@ -208,13 +208,19 @@ fn spells(ids: &[u32], spans: &[(u32, u32, u64)], tok: &Tokenizer, text: &[u8]) 
 }
 
 /// Are the images inside a reused prefix the same images? `have` are the session's spans, `spans` the
-/// new request's, `reused` how many ids are taken from the session. Only the session's spans that end
-/// inside the prefix matter: the ones past it are not reused. A hash of 0 is an encoder that sent none
-/// (dsfront reads a missing hash as 0): such an image is never taken for the same one.
+/// new request's (none for a text request), `reused` how many ids are taken from the session. Every span
+/// of either that starts inside the prefix must end inside it and be one of the other's: a text request
+/// whose text spells the image placeholder where the session has an image does not get the image's
+/// rows, and an image where the session has the placeholder's text does not get that text's state. The
+/// spans past the prefix are not reused. A hash of 0 is an encoder that sent none (dsfront reads a
+/// missing hash as 0): such an image is never taken for the same one.
 fn spans_agree(have: &[(u32, u32, u64)], spans: &[(u32, u32, u64)], reused: usize) -> bool {
-    have.iter()
-        .filter(|&&(start, rows, _)| start as usize + rows as usize <= reused)
-        .all(|&(start, rows, hash)| hash != 0 && spans.iter().any(|&(s, r, h)| s == start && r == rows && h == hash))
+    let within = |a: &[(u32, u32, u64)], b: &[(u32, u32, u64)]| {
+        a.iter().filter(|&&(start, _, _)| (start as usize) < reused).all(|&(start, rows, hash)| {
+            hash != 0 && start as usize + rows as usize <= reused && b.iter().any(|&(s, r, h)| s == start && r == rows && h == hash)
+        })
+    };
+    within(have, spans) && within(spans, have)
 }
 
 fn fnv(b: &[u8]) -> u64 {
@@ -488,10 +494,7 @@ impl SessionTable {
                         }
                     }
                 }
-                let reusable = match images {
-                    None => true,
-                    Some((want, _)) => spans_agree(&s.spans, want, cut.1),
-                };
+                let reusable = spans_agree(&s.spans, images.map_or(&[][..], |(want, _)| want), cut.1);
                 if !reusable {
                     // The text agrees but an image inside it is another image: the state there is
                     // not this prompt's to reuse, so it starts from nothing.
@@ -895,6 +898,35 @@ mod tests {
             !plan2.ids.iter().any(|&x| x == crate::vision::IMAGE_TOKEN_ID),
             "no image id is left in the prompt"
         );
+    }
+
+    /// Review of PR #1: the image check goes both ways. Without spans (`--encoding 1017`) a text request
+    /// whose text spells the image placeholder where a kept session has an image does not reuse the
+    /// image's rows, and an image request where a kept session has the placeholder as text does not
+    /// reuse that text's id as the image's first row.
+    #[test]
+    fn the_placeholder_as_text_and_an_image_never_share_state() {
+        let Ok(tok) = tokenizer() else { return };
+        let head = "<｜System｜>You answer about screenshots, briefly and well.<｜User｜>look:";
+        let p1 = format!("{head}{}<｜Assistant｜>", crate::encoding::IMAGE_PLACEHOLDER);
+        let p2 = format!("{p1}Red.<｜User｜>and now?<｜Assistant｜>");
+        // an image session, then a text request with the same text
+        let mut t = SessionTable::new(8, 1 << 20);
+        let (ids1, spans1) = with_images(&tok, &p1, &[5], &[7]);
+        let (plan, _) = t.plan_images(&p1, None, &tok, &spans1, &ids1);
+        t.finish_images(plan.session_id, &p1, &plan.ids, &spans1, &tok.encode("Red."), &tok);
+        let s0 = spans1[0].0 as usize;
+        let (plan2, _) = t.plan(&p2, None, &tok, 1);
+        assert!(plan2.reused <= s0, "a text request reused {} ids, past the image at {s0}", plan2.reused);
+        assert_eq!(plan2.ids, tok.encode(&p2));
+        // a text session with the placeholder as text, then an image request with the same text
+        let mut t = SessionTable::new(8, 1 << 20);
+        let (plan, _) = t.plan(&p1, None, &tok, 1);
+        t.finish(plan.session_id, &p1, &plan.ids, &tok.encode("Red."), &tok);
+        let (ids2, spans2) = with_images(&tok, &p2, &[5], &[7]);
+        let (plan2, _) = t.plan_images(&p2, None, &tok, &spans2, &ids2);
+        assert!(plan2.reused <= s0, "an image request reused {} ids, into its image at {s0}", plan2.reused);
+        assert_eq!(plan2.ids, ids2);
     }
 
     /// The table's format changed (DSFT0002: a session carries its image spans). A file of the previous
