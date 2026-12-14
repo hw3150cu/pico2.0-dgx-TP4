@@ -113,6 +113,29 @@ prompt text is the same, and this tokenizer change is not ported yet.
 To be added: sparkDash decode (1-8 concurrent streams), cold prefill (8K-256K) and the sparkDash quality suite,
 on a four-Spark switched fleet, 1214 against 1017 on the same build.
 
+## Works with sparkDash
+
+The front end is compatible with [sparkDash](https://github.com/MiaAI-Lab/sparkDash) (MiaAI-Lab) as it is: sparkDash
+identifies the server from its model card (`owned_by: "dsgb10"`), reads its live counters from `GET /metrics`
+(the `tensorfold:` series: requests running and waiting, generated, prompt and cached tokens, time to first token,
+prefill time), and runs its decode, prefill and quality benchmarks against the OpenAI endpoint. The `/metrics`
+endpoint is the community port of upstream PRs #12 / #20 (PATCHES.md #5). Thanks to MiaAI-Lab for sparkDash and its
+pico support.
+
+## Credits
+
+- **[Picom-code/pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4)** (Patrick Moorhead): pico v2.0, the multi-user
+  server, 1M context, the wide step, the stack4 drafting levers and the confidence gate, the vision and video
+  input; this tree is cut from it.
+- **[blaesus/dsgx10](https://github.com/blaesus/dsgx10)** (Andy Shu): the engine, kernels, RDMA ring, DSpark drafter
+  support and front end that pico builds on.
+- **[DeepSeek](https://huggingface.co/deepseek-ai)**: DeepSeek-V4.1-Flash-1214 and -1017, the DSpark drafter, the
+  reference encoding and inference code (MIT).
+- **[MiaAI-Lab](https://github.com/MiaAI-Lab)**: sparkDash, and upstream's thinking, 100-image and video input
+  (pico-dgx-ds4 PRs #4, #5, #6).
+- **Community fixes carried here** (PATCHES.md): calvarado2004 (#8), ajclark (#40), SvangenStudios (#10),
+  100menotu001 (#12), vesatikkanen (#20), cawilliamson (#36, #38).
+
 ## Licence
 
 MIT (upstream's LICENSE, unchanged). Lineage and third-party material: [NOTICE](NOTICE).

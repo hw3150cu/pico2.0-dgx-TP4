@@ -24,4 +24,7 @@ Third-party material in this tree, with its licence:
   above; at run time it imports the checkpoint's own `inference/vision.py` and `image_processor.py` (DeepSeek, MIT).
 - Not vendored, fetched at build time under their own licences: the Rust crates of `frontend/Cargo.lock`.
 
+Compatibility, not code: the `/metrics` series and the model card follow what MiaAI-Lab's sparkDash
+(https://github.com/MiaAI-Lab/sparkDash) reads for pico servers; no sparkDash code is included.
+
 No model weights are included. DeepSeek-V4.1-Flash-1214 and -1017 are published by DeepSeek under the MIT licence.
