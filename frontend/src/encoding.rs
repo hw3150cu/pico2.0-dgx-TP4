@@ -1360,8 +1360,9 @@ pub struct StreamParser {
 }
 
 /// Remove reserved model-only tokens, not arbitrary XML/code, from a complete parameter. This tree:
-/// an ASCII `<|` goes only when it spells a reserved token (ascii_reserved), and a marker that never
-/// closes is text, not the end of the value.
+/// an ASCII `<|` goes only when it spells a reserved token (ascii_reserved), a marker that never
+/// closes is text, not the end of the value, and the grounding markers (GROUNDING_TOKENS) stay, as
+/// in encoding.py's parse_tool_calls.
 fn clean_protocol(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
@@ -1382,7 +1383,13 @@ fn clean_protocol(s: &str) -> String {
                 if rest[..p].ends_with('｜') || rest[..p].ends_with('|') { Some(p+1) }
                 else { out.push_str(&rest[..p+1]);rest=&rest[p+1..];continue }
             } else { None };
-        match end { Some(n) => rest = &rest[n..], None => { out.push_str(rest); break } }
+        match end {
+            Some(n) => {
+                if GROUNDING_TOKENS.contains(&&rest[..n]) { out.push_str(&rest[..n]) }
+                rest = &rest[n..]
+            }
+            None => { out.push_str(rest); break }
+        }
     }
     out
 }
@@ -1391,18 +1398,40 @@ fn clean_protocol(s: &str) -> String {
 /// spelling (`name|>`, a name without whitespace, `<` or `>`, at most 64 bytes), Some(None) when the
 /// text cannot be one (ordinary text such as F#'s or Elm's `<|` operator), None while it may still
 /// become one.
-fn ascii_reserved(rest: &str) -> Option<Option<usize>> {
+fn ascii_reserved(rest: &str) -> Option<Option<usize>> { reserved_close(rest, '|') }
+
+/// ascii_reserved for the bar `bar`: `|`, or the full-width `｜` of the model's own tokens.
+fn reserved_close(rest: &str, bar: char) -> Option<Option<usize>> {
     let mut it = rest.char_indices().peekable();
     while let Some((i, c)) = it.next() {
         if i >= 64 || c.is_whitespace() || c == '<' || c == '>' {
             return Some(None);
         }
-        if c == '|' {
+        if c == bar {
             match it.peek() {
                 Some(&(j, '>')) => return Some(Some(j + 1)),
                 None => return None,
                 Some(_) => {}
             }
+        }
+    }
+    None
+}
+
+/// After `</｜DSML｜` in reasoning or content: Some(Some(n)) when the next `n` bytes close a stray
+/// closing tag (` calls>`, `invoke>`: a tag name between optional spaces, at most 64 bytes),
+/// Some(None) when the text cannot be one, None while it may still become one.
+fn dsml_close_tag(rest: &str) -> Option<Option<usize>> {
+    let (mut name, mut after) = (false, false);
+    for (i, c) in rest.char_indices() {
+        if i >= 64 {
+            return Some(None);
+        }
+        match c {
+            '>' if name => return Some(Some(i + 1)),
+            ' ' | '\t' => after = name,
+            c if (c.is_ascii_alphanumeric() || c == '_') && !after => name = true,
+            _ => return Some(None),
         }
     }
     None
@@ -1588,10 +1617,31 @@ impl StreamParser {
                     if marker == "\n\n<｜DSML｜" { self.consume(2); continue }
                     if marker == EOS { self.saw_eos = true; self.buf.clear(); self.phase = Phase::Done; return }
                     if marker == THINK_END { self.consume(marker.len()); self.phase = Phase::Content; continue }
-                    if marker == THINK_START { self.consume(marker.len()); self.phase = Phase::Reasoning; continue }
-                    if marker == "<|" || marker == "</|" {
-                        // An ASCII spelling of a reserved token is dropped; any other `<|` is text.
-                        match ascii_reserved(&self.buf[marker.len()..]) {
+                    // A <think> is a control token, never text (encoding.py refuses it in content): in
+                    // content it is dropped and the text after it stays content, as a stray </think> is.
+                    if marker == THINK_START { self.consume(marker.len()); continue }
+                    if marker == "<|" || marker == "</|" || marker == "<｜" || marker == "</｜" {
+                        // A reserved token (`<|name|>`, `<｜name｜>`: no whitespace, at most 64 bytes) is
+                        // dropped, but for the grounding markers, which are the answer's own (1214's
+                        // encoding.py keeps them in content); any other `<|` or `<｜` is text.
+                        let bar = if marker.ends_with('|') { '|' } else { '｜' };
+                        match reserved_close(&self.buf[marker.len()..], bar) {
+                            Some(Some(n)) => {
+                                let n = marker.len() + n;
+                                if GROUNDING_TOKENS.contains(&&self.buf[..n]) { self.text(self.buf[..n].to_string(), out) }
+                                self.consume(n); continue
+                            }
+                            Some(None) => { self.text("<".into(), out); self.consume(1); continue }
+                            None if at_end => { self.text("<".into(), out); self.consume(1); continue }
+                            None => return,
+                        }
+                    }
+                    // A ｜DSML｜ with no `<` before it opens nothing: the token alone goes.
+                    if marker == DSML { self.consume(marker.len()); continue }
+                    if marker == DSML_CLOSE {
+                        // A stray closing tag (`</｜DSML｜ invoke>`) is dropped; text with no tag name and
+                        // `>` close after it stays text.
+                        match dsml_close_tag(&self.buf[marker.len()..]) {
                             Some(Some(n)) => { self.consume(marker.len() + n); continue }
                             Some(None) => { self.text("<".into(), out); self.consume(1); continue }
                             None if at_end => { self.text("<".into(), out); self.consume(1); continue }
@@ -1599,20 +1649,17 @@ impl StreamParser {
                         }
                     }
                     let Some(e) = self.buf.find('>') else { if at_end { self.buf.clear() } return };
-                    if marker == DSML_OPEN {
-                        let tag = self.buf[DSML_OPEN.len()..e].trim().to_string();
-                        if tag == "calls" || tag == "tool_calls" {
-                            if !self.tools { self.fail("tool protocol without declared tools"); return }
-                            self.open_block(); self.consume(e+1); self.phase = Phase::Calls; continue
-                        }
-                        if let Some((0,end))=opening(&self.buf,"invoke") {
-                            if !self.tools { self.fail("tool protocol without declared tools");return }
-                            self.open_block(); self.consume(end);self.phase=Phase::Name;continue
-                        }
-                        self.fail("unrecognized tool protocol tag"); return
+                    // DSML_OPEN: a tool-call block, or malformed protocol
+                    let tag = self.buf[DSML_OPEN.len()..e].trim().to_string();
+                    if tag == "calls" || tag == "tool_calls" {
+                        if !self.tools { self.fail("tool protocol without declared tools"); return }
+                        self.open_block(); self.consume(e+1); self.phase = Phase::Calls; continue
                     }
-                    // Reserved model tokens and stray closing protocol tags are not user text.
-                    self.consume(e+1);
+                    if let Some((0,end))=opening(&self.buf,"invoke") {
+                        if !self.tools { self.fail("tool protocol without declared tools");return }
+                        self.open_block(); self.consume(end);self.phase=Phase::Name;continue
+                    }
+                    self.fail("unrecognized tool protocol tag"); return
                 }
                 Phase::Calls => {
                     let n = self.buf.len()-self.buf.trim_start().len(); self.consume(n);
@@ -2104,6 +2151,89 @@ mod tests {
         }
         let text=format!("a<|place_holder_mm_span|>b <| c{EOS}");
         for w in 1..=text.chars().count() { let (_,c,_,e)=wire_run(&text,w,false);assert_eq!(c,"ab <| c");assert!(e.is_none()); }
+    }
+
+    /// Review of PR #1: 1214's grounding markers are the answer's own text (encoding.py keeps them in
+    /// content and in arguments), in content, in reasoning and in a tool call's arguments.
+    #[test]
+    fn wire_grounding_markers_are_kept() {
+        let g = "See <｜ref｜>the cat<｜/ref｜><｜box｜>[[10,20,30,40]]<｜/box｜> and <｜point｜>(1,2)<｜/point｜>, <｜polygon｜>p<｜/polygon｜>.";
+        for tools in [false, true] {
+            let text = format!("{g}<｜User｜>{EOS}");
+            for w in 1..=text.chars().count() {
+                let (_, c, _, e) = wire_run(&text, w, tools);
+                assert_eq!(c, g, "width {w}");
+                assert!(e.is_none());
+            }
+        }
+        let text = format!("why {g}</think>{g}{EOS}");
+        for w in 1..=text.chars().count() {
+            let mut p = StreamParser::with_tools(ThinkingMode::Thinking, false);
+            let mut ds = Vec::new();
+            for chunk in text.chars().collect::<Vec<_>>().chunks(w) { p.push(&chunk.iter().collect::<String>(), &mut ds) }
+            p.finish(&mut ds);
+            let m = message(ds);
+            assert_eq!((m.reasoning_content.as_str(), m.content.as_str()), (format!("why {g}").as_str(), g), "width {w}");
+        }
+        let text = WIRE_CALL.replace(">pwd<", ">look at <｜ref｜>x<｜/ref｜><｜box｜>b<｜/box｜><｜User｜><");
+        for w in 1..=text.chars().count() {
+            let (_, _, calls, e) = wire_run(&text, w, true);
+            assert!(e.is_none());
+            assert_eq!(calls[0].1, "{\"cmd\": \"look at <｜ref｜>x<｜/ref｜><｜box｜>b<｜/box｜>\"}", "width {w}");
+        }
+    }
+
+    /// Review of PR #1: a <think> in content is dropped like a stray </think>; what follows it stays
+    /// content (in Chat mode the reply had gone to reasoning_content, which a Chat reply does not carry).
+    #[test]
+    fn wire_think_in_content_stays_content() {
+        let text = format!("quote <think> then the rest{EOS}");
+        for w in 1..=text.chars().count() {
+            let (r, c, _, e) = wire_run(&text, w, false);
+            assert_eq!((r.as_str(), c.as_str()), ("", "quote  then the rest"), "width {w}");
+            assert!(e.is_none());
+        }
+        let text = format!("thought</think>answer <think> more answer{EOS}");
+        for w in 1..=text.chars().count() {
+            let mut p = StreamParser::with_tools(ThinkingMode::Thinking, false);
+            let mut ds = Vec::new();
+            for chunk in text.chars().collect::<Vec<_>>().chunks(w) { p.push(&chunk.iter().collect::<String>(), &mut ds) }
+            p.finish(&mut ds);
+            let m = message(ds);
+            assert_eq!((m.reasoning_content.as_str(), m.content.as_str()), ("thought", "answer  more answer"), "width {w}");
+        }
+    }
+
+    /// Review of PR #1: a `<｜` or `</｜` that closes no reserved token, a ｜DSML｜ without `<` and a
+    /// `</｜DSML｜` with no tag after it neither take the text up to a later `>` nor, at the end, the
+    /// rest of the reply.
+    #[test]
+    fn wire_unclosed_fullwidth_markers_are_text() {
+        for (text, want) in [
+            ("a <｜ b > c", "a <｜ b > c"),
+            ("a </｜ b > c", "a </｜ b > c"),
+            ("tail <｜open", "tail <｜open"),
+            ("tail </｜open", "tail </｜open"),
+            ("标题<｜副标题 x>y", "标题<｜副标题 x>y"),
+            ("the ｜DSML｜ token, then x > y", "the  token, then x > y"),
+            ("a </｜DSML｜ is a close tag > b", "a </ is a close tag > b"),
+            ("a</｜DSML｜ invoke>b</｜DSML｜calls >c", "abc"),
+            ("x<｜User｜>y<｜place_holder_mm_span_0｜>z", "xyz"),
+        ] {
+            for tools in [false, true] {
+                let text = format!("{text}{EOS}");
+                for w in 1..=text.chars().count() {
+                    let (_, c, _, e) = wire_run(&text, w, tools);
+                    assert_eq!(c, want, "{text:?} width {w}");
+                    assert!(e.is_none(), "{text:?} width {w}");
+                }
+                // cut off (max_tokens): the same text, nothing held back or dropped
+                let cut = text.strip_suffix(EOS).unwrap();
+                for w in 1..=cut.chars().count() {
+                    assert_eq!(wire_run(cut, w, tools).1, want, "{cut:?} width {w}");
+                }
+            }
+        }
     }
 
     /// The tool-call blocks' places in the pushed text (for the loop guard), wherever the chunks cut.
