@@ -7,7 +7,24 @@ fleet/*.conf
 !fleet/homelab.conf
 !fleet/*.example.conf
 
-# local backups
+# local backups and editor/OS files
 *.orig
 *.orig-*
 *.bak
+*.swp
+.DS_Store
+
+# Python cache
+__pycache__/
+*.pyc
+
+# secrets, runtime state, and model artifacts
+.env
+.env.*
+api-key
+*.key
+*.pem
+*.log
+*.dsw
+*.spill
+front.table

@@ -9,7 +9,7 @@ DeepSeek-V4.1-Flash-1017 unchanged, because the two checkpoints share the archit
 dtypes and shapes, and the prompt format.
 
 Lineage: [blaesus/dsgx10](https://github.com/blaesus/dsgx10) (Andy Shu) -> [Picom-code/pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4)
-v2.0 -> pico-core (a trimmed fork) -> this tree. [PATCHES.md](PATCHES.md) lists every change against pico v2.0.
+v2.0 -> this tree (a trimmed fork). [PATCHES.md](PATCHES.md) lists every change against pico v2.0.
 
 ## What is new in 20261214
 
@@ -204,7 +204,7 @@ shapes, and reports which weights changed.
 | Confidence gate on vs off, same prompt | identical output (the gate only chooses which drafts are verified) |
 | Prompt text vs 1214's `encoding.py` (`dsfront enccheck`, upstream's `gen_encoding_cases.py`) | 6,305 encode and 4,009 parse cases, 0 mismatches (v4.1: 6,201 / 4,009; 1017: 6,305 / 4,009) |
 | Token ids vs 1214's `tokenize_prompt` (`--encoding 1214`) | 7,328 prompts and 1,513 session cases (7,368 requests), 0 mismatches |
-| Front end `cargo test` (with `DSFRONT_TEST_TOKENIZER` set to the checkpoint's `tokenizer.json`) | 86 passed |
+| Front end `cargo test` (with `DSFRONT_TEST_TOKENIZER` set to the checkpoint's `tokenizer.json`) | 88 passed (86 lib + 2 bin) |
 
 How `--encoding 1214` was validated: `frontend/tools/gen_tokenize_cases.py --checkpoint <1214> --out cases.jsonl
 --from <upstream gen_encoding_cases.py output>` runs the checkpoint's own `encoding.py` (`encode_messages` and
@@ -307,8 +307,9 @@ pico support.
   (pico-dgx-ds4 PRs #4, #5, #6).
 - **Community fixes carried here** (PATCHES.md): calvarado2004 (#8), ajclark (#40), SvangenStudios (#10),
   100menotu001 (#12), vesatikkanen (#20), cawilliamson (#36, #38, #37), grisetio (#19, issue #18), ofan (#2),
-  mpfaffenberger (#15, #7, issue #14), imadcat (#41) and thkempka (#9), jcrapsey (issue #35).
+  mpfaffenberger (#15, #7, issue #14), imadcat (#41) and thkempka (#9), jcrapsey (issue #35),
+  sayyidfareed (#29), cryptobandit-builds (#55).
 
 ## Licence
 
-MIT (upstream's LICENSE, unchanged). Lineage and third-party material: [NOTICE](NOTICE).
+MIT ([LICENSE](LICENSE)). Lineage and third-party material: [NOTICE](NOTICE).

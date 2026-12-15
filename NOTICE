@@ -1,7 +1,7 @@
 # Notices
 
-pico 20261214 is cut from pico-core, a trimmed fork. The code is under the MIT licence in LICENSE, which is upstream's and is
-kept unchanged; it covers this tree's changes too.
+pico 20261214 is a trimmed fork of Picom-code/pico-dgx-ds4 v2.0. The code is under the MIT licence in LICENSE,
+which preserves upstream's notice and covers this repository's changes too.
 
 Lineage:
 - blaesus/dsgx10, by Andy Shu (MIT): the engine and front end.
@@ -9,8 +9,8 @@ Lineage:
 - Community changes carried here, from upstream issues and pull requests: #8 (calvarado2004), #10
   (SvangenStudios), #12/#20 (100menotu001), #36 and #38 (cawilliamson); #40 (ajclark) is an equivalent of
   fix 1. Ported in pico 20261214: #19 (grisetio, issue #18), #2 (ofan), #15 and #7 (mpfaffenberger), #41
-  (imadcat, a rebase of #9 by thkempka), #37 (cawilliamson); the fix for issue #35 (reported by jcrapsey) is
-  this tree's. PATCHES.md lists them.
+  (imadcat, a rebase of #9 by thkempka), #37 (cawilliamson), #29 (sayyidfareed), and #55 (cryptobandit-builds);
+  the fix for issue #35 (reported by jcrapsey) is this tree's. PATCHES.md lists them.
 
 Third-party material in this tree, with its licence:
 - `frontend/src/encoding.rs`: a Rust port of DeepSeek's `encoding/encoding.py` for DeepSeek-V4.1-Flash,
