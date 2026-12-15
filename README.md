@@ -8,29 +8,29 @@ The name follows DeepSeek's checkpoint naming: pico 20261214 serves DeepSeek-V4.
 DeepSeek-V4.1-Flash-1017 unchanged, because the two checkpoints share the architecture, the 96,085 tensor names,
 dtypes and shapes, and the prompt format.
 
-Lineage: [blaesus/dsgx10](https://github.com/blaesus/dsgx10) (Andy Shu) -> [Picom-code/pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4)
-v2.0 -> this tree (a trimmed fork). [PATCHES.md](PATCHES.md) lists every change against pico v2.0.
+Lineage: [blaesus/dsgx10](https://github.com/blaesus/dsgx10) (Andy Shu) → [Picom-code/pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4)
+v2.0 → this tree (a trimmed fork). [PATCHES.md](PATCHES.md) lists every change against pico v2.0.
 
 ## What is new in 20261214
 
 - **DeepSeek-V4.1-Flash-1214** provisioning and serving, with its own vision tower (all 266 vision tensors changed
   from 1017).
-- **A faster prefill MoE kernel** (`DSGB10_UPV=53`, PATCHES.md #12): prefill +1.8 % to +3.1 %, bitwise-identical
-  outputs.
-- **16K-row prefill chunks** and draft settings tuned on a switched fleet (PATCHES.md #13); the confidence gate
-  off by default (`GATE=1` turns it on): fitted on 1017, it gave no gain on 1214 at one stream.
-- **1214's own tokenisation** (`--encoding 1214`, the default in `scripts/start.sh`; PATCHES.md #17): control-token
-  strings inside messages are ordinary text, as in DeepSeek's reference encoder.
-- **Tool calls:** parsed anywhere in the output, malformed protocol answered as an error instead of content
-  (#15, with 1214's grounding markers kept in the output, #22); the loop guard no longer stops calls with repetitive
-  arguments (#16); opt-in `--stream-tool-args` (#20).
-- **Batched decoding** bit-identical to the same sessions alone: at 9..16 rows (#14), and in the wide steps of 5-8
-  concurrent streams (no `DSGB10_EXACT_SOLO`, #25). **16 slots** (#25): 16 streams decode together, +57 % at c16.
-- **Images, optional:** `VISION=1` runs the encoder as a part of the service (#18), and image turns get prefix
-  reuse (#19). Opt-in io-wq affinity for Engram files on ZFS (`IOWQ_AFF=1`, #21).
-- **Sessions:** a session a request forks from stays until that request ends (#23). Opt-in: the Engram row cache
-  committed at start, so available memory stays flat while serving (`ENGRAM_PREFAULT=1`, #24).
-- [Upstream issues and PRs](#upstream-issues-and-prs) this release takes, and those it does not.
+- **Faster prefill MoE kernel** (`DSGB10_UPV=53`, [PATCHES.md](PATCHES.md) #12): prefill +1.8% to +3.1%,
+  bitwise-identical outputs.
+- **16K-row prefill chunks** and draft settings tuned on a switched fleet (#13); the confidence gate is off by default
+  (`GATE=1` turns it on): fitted on 1017, it gave no gain on 1214 at one stream.
+- **1214 tokenisation** (`--encoding 1214`, default in `scripts/start.sh`; #17): control-token strings inside messages
+  are treated as ordinary text, matching DeepSeek's reference encoder.
+- **Tool calls:** parsed anywhere in the output, malformed protocol answered as an error instead of content (#15, with
+  1214's grounding markers preserved in output, #22); the loop guard ignores tool-call blocks so repetitive arguments
+  are not cut (#16); opt-in `--stream-tool-args` (#20).
+- **Batched decoding** bit-identical to solo runs: at 9–16 rows (#14) and in the wide steps of 5–8 concurrent streams
+  (no `DSGB10_EXACT_SOLO`, #25). **16 slots** (#25): 16 streams decode together (+57% at c16).
+- **Optional images:** `VISION=1` runs the encoder as part of the service (#18), and image turns get prefix reuse (#19).
+  Opt-in io-wq affinity for Engram files on ZFS (`IOWQ_AFF=1`, #21).
+- **Sessions:** a session a request forks from is pinned until that request ends (#23). Opt-in Engram row-cache
+  prefaulting (`ENGRAM_PREFAULT=1`, #24).
+- [Upstream issues and PRs](#upstream-issues-and-prs) carried in this release, and those not taken.
 
 ## What's here
 
@@ -49,7 +49,7 @@ v2.0 -> this tree (a trimmed fork). [PATCHES.md](PATCHES.md) lists every change 
 - 4 × DGX Spark (GB10, 128 GB), CUDA 13.0, Ubuntu / DGX OS.
 - The ConnectX-7 ports either cabled in a ring (`fleet/homelab.conf`) or on a switch with one port per PCI
   domain on every box (`fleet/switch.example.conf`).
-- On rank 0: cmake ≥ 3.28, Rust (cargo), `libibverbs-dev`, Python 3, passwordless SSH to ranks 1-3, and a full
+- On rank 0: CMake ≥ 3.28, Rust (cargo), `libibverbs-dev`, Python 3, passwordless SSH to ranks 1–3, and a full
   copy of [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
   (about 476 GB).
 - Disk on every box: about 128 GB for its weight file and Engram shards, plus room for the session spill (up to
@@ -110,20 +110,22 @@ header. `scripts/start.sh logs` follows the front end's log; `stop`, `stop-forge
 | `ENGRAM_PREFAULT` | `0` | `1`: `--engram-prefault` (upstream PR #55): the Engram row cache (4 GiB a rank) is committed at start, so a rank's available memory stays flat instead of falling by up to 4 GiB as the cache fills. On GB10 the committed cache also leaves the device memory the session store is sized from: on the fleet below the store went from 12.00 to 9.22 GiB a rank, with no decode gain ([Measured](#measured)) |
 | `EXTRA_FRONT_ARGS` | empty | more dsfront flags, for example `--stream-tool-args` ([below](#streaming-tool-calls-in-pieces-optional)) |
 
-dsfront flags added: `--encoding 1214`, `--stream-tool-args`, `--protocol-error-dir DIR` (also
-`DSFRONT_PROTOCOL_ERROR_DIR`; off by default: on a malformed tool-call protocol, the output's raw bytes and ids in
-a new private directory; they hold conversation text), and `DSFRONT_DUMP_DIR` for `--dump-dir`, which now also
-writes each output's raw bytes (`N.out.bin`).
+### Front-end flags, protocol handling and loop guard
 
-A malformed or unfinished tool call (DSML that does not parse, DSML in a request without tools, a call cut off by
-`max_tokens` or a stop string) is answered as an error (HTTP 500, or an error event in a stream: "malformed model
-output protocol: ..."), never as content. In reasoning and content, the model's reserved tokens (`<｜User｜>`,
-`<｜Assistant｜>`, a `<think>` or `</think>` in content, a stray `</｜DSML｜ ...>` close tag) are dropped, as DeepSeek's
-reference parser cannot return them either; 1214's eight grounding markers (`<｜ref｜>`, `<｜box｜>`, `<｜point｜>`,
-`<｜polygon｜>` and their closes) stay, in tool-call arguments too, and any other `<｜` or `<|` that does not close as
-a token (`name｜>`, no whitespace, at most 64 bytes) is text. The repetition guard (`--no-loop-guard` turns it off) stops a reply that
-repeats a 32-256-token n-gram 4 times, one token 64 times, or 8 identical lines of 16+ characters; it does not look
-inside tool-call blocks.
+- **New `dsfront` flags:** `--encoding 1214`, `--stream-tool-args`, `--protocol-error-dir DIR` (also
+  `DSFRONT_PROTOCOL_ERROR_DIR`; off by default — writes a failed parse's raw bytes and token ids to a new private
+  directory; contains conversation text), and `DSFRONT_DUMP_DIR` for `--dump-dir` (which now also writes each output's
+  raw bytes as `N.out.bin`).
+- **Tool-call protocol errors:** a malformed or unfinished tool call (unparseable DSML, DSML in a request without
+  tools, or a call cut off by `max_tokens` or a stop string) is returned as an error (HTTP 500, or a stream error event:
+  `"malformed model output protocol: ..."`), never as assistant content.
+- **Reserved tokens & grounding markers:** in reasoning and content, reserved model tokens (`<｜User｜>`,
+  `<｜Assistant｜>`, `<think>` or `</think>` in content, stray `</｜DSML｜ ...>` close tags) are dropped, matching
+  DeepSeek's reference parser. 1214's eight grounding markers (`<｜ref｜>`, `<｜box｜>`, `<｜point｜>`, `<｜polygon｜>`
+  and their closes) are preserved in both text and tool-call arguments, and any `<｜` or `<|` that does not close as a
+  reserved token (`name｜>`, no whitespace, ≤ 64 bytes) stays plain text.
+- **Repetition guard:** (`--no-loop-guard` disables it) stops a reply that repeats a 32–256-token n-gram 4 times, one
+  token 64 times, or 8 identical lines of 16+ characters; it ignores tokens inside tool-call blocks.
 
 ### Images (optional)
 
@@ -187,6 +189,8 @@ CPU 12, the probe ring with `--wave-probe`). Rank logs say `engram: rank N: work
 reads at depth 128 going from 19.5k/s to 241k/s and cold prefill from about 4.7k to 9.35k tok/s. Workers that the
 first submit already started keep the reader's core until they exit when idle.
 
+### Checkpoint comparison
+
 `python3 scripts/compare_ckpt.py <old> <new>` checks that two checkpoints have the same tensor names, dtypes and
 shapes, and reports which weights changed.
 
@@ -225,65 +229,62 @@ assistant content that is not a string) is followed under `--encoding 1214`.
 ## Measured
 
 Four DGX Spark (GB10), switched two-rail RoCE fabric, DeepSeek-V4.1-Flash-1214, `scripts/start.sh` defaults
-(`FABRIC=switch`), 2026-12-14. [sparkDash](https://github.com/MiaAI-Lab/sparkDash) benchmarks; three decode runs
-on builds of this release, one cold prefill run of each context size per build (the range is shown).
+(`FABRIC=switch`), 2026-12-14, using [sparkDash](https://github.com/MiaAI-Lab/sparkDash) benchmarks.
 
-Decode, aggregate tok/s over all streams (greedy, thinking off, prose prompts, 2,048 tokens a stream). The
-defaults: 16 slots, exact wide steps (#25); one run. Runs with 8 slots gave c1-c8 within 1 % of these.
+**Decode** — aggregate and slowest-stream tok/s (greedy, thinking off, prose prompts, 2,048 tokens/stream; 16 slots,
+exact wide steps #25, one run; prior 8-slot runs were within 1% at c1–c8):
 
-| Concurrent streams | 4 | 8 | 16 | 2 | 1 |
-|---|---|---|---|---|---|
-| Aggregate tok/s | 195.0 | 254.8 | 348.9 | 144.7 | 105.4 |
-| Slowest stream, tok/s | 48.9 | 32.0 | 21.9 | 72.6 | 105.4 |
+| Concurrent streams | 1 | 2 | 4 | 8 | 16 |
+|---|---:|---:|---:|---:|---:|
+| Aggregate tok/s | 105.4 | 144.7 | 195.0 | 254.8 | 348.9 |
+| Slowest stream, tok/s | 105.4 | 72.6 | 48.9 | 32.0 | 21.9 |
 
-Cold prefill (nothing reused), tok/s:
+**Cold prefill** — nothing reused, tok/s (range across builds of this release):
 
 | Context | 8K | 16K | 32K | 128K | 256K |
-|---|---|---|---|---|---|
-| tok/s | 11,883-12,021 | 11,955-11,994 | 11,864-11,888 | 11,738-11,770 | 11,590-11,616 |
+|---|---:|---:|---:|---:|---:|
+| tok/s | 11,883–12,021 | 11,955–11,994 | 11,864–11,888 | 11,738–11,770 | 11,590–11,616 |
 
-Quality (sparkDash quality suite, scoring version 5, thinking on): 98.2 %: qa 150/150, reasoning 200/200,
-arithmetic 200/200, tracking 199/200, GSM8K 188/188, MMLU-Pro 254/300 (17 of the 300 stopped at the suite's
-6,144-token cap). Measured before the fixes of PATCHES.md #22-#24, which change neither the prompt tokens nor
-plain-text answers.
+**Quality** (sparkDash quality suite, scoring v5, thinking on): **98.2%** — qa 150/150, reasoning 200/200,
+arithmetic 200/200, tracking 199/200, GSM8K 188/188, MMLU-Pro 254/300 (17 of the 300 hit the suite's
+6,144-token cap). Measured before PATCHES.md #22–#24, which change neither prompt tokens nor plain-text answers.
 
-Settings that are not the default, measured the same way (one decode run each):
+**Non-default settings** (same decode benchmark, aggregate tok/s, one run each):
 
 | Setting | c4 | c8 | c16 | Note |
-|---|---|---|---|---|
-| 8 slots, `DSGB10_EXACT_SOLO=136` (the previous defaults) | 194.6 | 252.3 | 221.8 | 8 streams at once differ from each alone |
-| `DSGB10_WIDE=0` (no wide steps) | 193.9 | 236.3 | | |
-| `ENGRAM_PREFAULT=1`, two runs | 190.7, 181.7 | 245.5, 247.9 | | session store 12.00 -> 9.22 GiB a rank |
+|---|---:|---:|---:|---|
+| 8 slots, `DSGB10_EXACT_SOLO=136` (previous defaults) | 194.6 | 252.3 | 221.8 | 8 streams at once differ from each alone |
+| `DSGB10_WIDE=0` (no wide steps) | 193.9 | 236.3 | — | 8 streams identical to solo |
+| `ENGRAM_PREFAULT=1` (two runs) | 190.7, 181.7 | 245.5, 247.9 | — | session store 12.00 → 9.22 GiB/rank |
 
 ## Upstream issues and PRs
 
 Against [Picom-code/pico-dgx-ds4](https://github.com/Picom-code/pico-dgx-ds4), as of this release.
 
-Carried or fixed here:
+Carried or fixed here (ordered by [PATCHES.md](PATCHES.md)):
 
 | Upstream | What | Here |
 |---|---|---|
-| issue #8, PRs #3 (ofan), #40 (ajclark) | sampler noise could be +inf at temperature > 0 | PATCHES.md #1 (the same fix as #3 / #40) |
+| issue #8, PRs #3 (ofan), #40 (ajclark) | sampler noise could be +inf at temperature > 0 | #1 (same fix as #3 / #40) |
+| PR #36 (cawilliamson) | session table limits | #3 |
 | PR #10 (SvangenStudios) | RoCE GID by address | #4 |
 | PRs #12 / #20 (100menotu001, vesatikkanen) | `GET /metrics` | #5 |
-| PR #36 (cawilliamson) | session table limits | #3 |
 | PR #38 (cawilliamson) | prefill interleave | #11 |
-| issue #18, PR #19 (grisetio) | 9..16-row batch steps not bit-identical with `DSGB10_EXACT_SOLO` | #14 |
+| issue #18, PR #19 (grisetio) | 9–16-row batch steps not bit-identical with `DSGB10_EXACT_SOLO` | #14 |
 | PR #2 (ofan) | tool calls anywhere, malformed protocol as an error | #15 |
-| issue #35 (jcrapsey) | the loop guard stopped valid tool calls | #16 (this tree's fix) |
-| PR #15 (mpfaffenberger) | the vision encoder as a part of the service | #18 |
-| PR #41 (imadcat; a rebase of #9 by thkempka) | prefix reuse for image turns | #19 |
+| issue #35 (jcrapsey) | loop guard stopped valid tool calls | #16 (this tree's fix) |
+| PR #15 (mpfaffenberger) | vision encoder as part of the service | #18 |
+| PR #41 (imadcat; rebase of #9 by thkempka) | prefix reuse for image turns | #19 |
 | issue #14, PR #7 (mpfaffenberger) | stream tool calls in pieces | #20 (opt-in) |
 | PR #37 (cawilliamson) | io-wq workers off the Engram reader's CPU | #21 (opt-in) |
-| PR #29 (sayyidfareed) | a fork's parent evicted by the fork's own plan | #23 (a smaller version of the fix) |
+| PR #29 (sayyidfareed) | fork parent evicted by the fork's own plan | #23 (smaller fix) |
 | PR #55 (cryptobandit-builds), issue #27 | Engram row cache committed at start | #24 (opt-in, as upstream) |
-| issue #27 (letsrock85) | limited reasoning levels; no `/metrics`; memory growth | `reasoning_effort` takes `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `ultra`, `max` and 1-100; `/metrics` is #5; the memory growth is the Engram cache filling (at most 4 GiB a rank, inside the room the session store leaves), flat with `ENGRAM_PREFAULT=1` (#24) |
+| issue #27 (letsrock85) | limited reasoning levels; no `/metrics`; memory growth | `reasoning_effort` takes `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `ultra`, `max` and 1–100; `/metrics` is #5; memory growth is the Engram cache filling (≤ 4 GiB/rank, inside reserved room), flat with `ENGRAM_PREFAULT=1` (#24) |
 
-Not taken in this release: #47 (the Anthropic Messages API), #39 and #49 (more `/metrics` series), #51 (dsfront's
-default encoding; `scripts/start.sh` passes `--encoding` itself), #52 (another multimodal prefix cache, overlapping
-#41; its encoder-side cache is #19 here), #21, #23, #25, #26, #30 and #33 (text checkpoints and fork selection),
-#54 (`--prefill-chunk`; `--interleave-pct`, #11, already lets paused requests decode between a long prefill's
-chunks).
+Not taken in this release: #21, #23, #25, #26, #30 and #33 (text checkpoints and fork selection), #39 and #49 (more
+`/metrics` series), #47 (Anthropic Messages API), #51 (`dsfront` default encoding; `scripts/start.sh` passes
+`--encoding` itself), #52 (multimodal prefix cache overlapping #41; encoder-side cache is #19 here), and #54
+(`--prefill-chunk`; `--interleave-pct`, #11, already lets paused requests decode between a long prefill's chunks).
 
 ## Works with sparkDash
 
@@ -310,6 +311,6 @@ pico support.
   mpfaffenberger (#15, #7, issue #14), imadcat (#41) and thkempka (#9), jcrapsey (issue #35),
   sayyidfareed (#29), cryptobandit-builds (#55).
 
-## Licence
+## License
 
 MIT ([LICENSE](LICENSE)). Lineage and third-party material: [NOTICE](NOTICE).
